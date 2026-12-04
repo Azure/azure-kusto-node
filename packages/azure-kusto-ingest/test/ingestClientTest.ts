@@ -484,29 +484,199 @@ describe("KustoIngestClient", () => {
             }
         });
 
-        it("preserves custom descriptor preparation and cleanup", async () => {
+        it.each(["success", "prepare failure", "upload failure", "queue failure"])("preserves custom preparation and cleanup after %s", async (outcome) => {
             const descriptor = new FileDescriptor("source.avro", null, 1234);
             const client = new KustoIngestClient("https://cluster.kusto.windows.net", { database: "db", table: "table" });
             const sandbox = sinon.createSandbox();
             const props = { format: DataFormat.AVRO };
+            const error = new Error(outcome);
             const prepare = sandbox.stub(descriptor, "prepare").resolves("prepared.avro");
             const cleanup = sandbox.stub(descriptor, "cleanup").resolves();
             const upload = sandbox.stub(client, "uploadToBlobWithRetry").resolves("https://storage.blob.core.windows.net/container/file");
             const queued = sandbox.stub(client, "ingestFromBlob").resolves();
+            if (outcome === "prepare failure") {
+                prepare.rejects(error);
+            } else if (outcome === "upload failure") {
+                upload.rejects(error);
+            } else if (outcome === "queue failure") {
+                queued.rejects(error);
+            }
 
             try {
-                await client.ingestFromFile(descriptor, props);
+                const operation = client.ingestFromFile(descriptor, props);
+                if (outcome === "success") {
+                    await operation;
+                } else {
+                    await assert.rejects(operation, (actual) => actual === error);
+                }
 
                 sandbox.assert.calledOnceWithExactly(prepare, props);
                 sandbox.assert.calledOnce(cleanup);
                 sandbox.assert.calledOn(cleanup, descriptor);
-                assert.strictEqual(upload.firstCall.args[0], "prepared.avro");
-                const blob = queued.firstCall.args[0];
-                assert.ok(blob instanceof BlobDescriptor);
-                assert.strictEqual(blob.size, 1234);
+                if (outcome === "prepare failure") {
+                    sandbox.assert.notCalled(upload);
+                } else {
+                    assert.strictEqual(upload.firstCall.args[0], "prepared.avro");
+                }
+                if (outcome === "prepare failure" || outcome === "upload failure") {
+                    sandbox.assert.notCalled(queued);
+                } else {
+                    const blob = queued.firstCall.args[0];
+                    assert.ok(blob instanceof BlobDescriptor);
+                    assert.strictEqual(blob.size, 1234);
+                }
             } finally {
                 sandbox.restore();
                 client.close();
+            }
+        });
+
+        it.each([
+            { outcome: "success", delegatesCleanup: true },
+            { outcome: "prepare failure", delegatesCleanup: true },
+            { outcome: "upload failure", delegatesCleanup: true },
+            { outcome: "queue failure", delegatesCleanup: true },
+            { outcome: "success", delegatesCleanup: false },
+            { outcome: "cleanup failure", delegatesCleanup: false },
+        ])("honors delegated preparation and custom cleanup after $outcome (super cleanup: $delegatesCleanup)", async ({ outcome, delegatesCleanup }) => {
+            const source = await tmpFile({ postfix: ".csv" });
+            const extra = await tmpFile();
+            const client = new KustoIngestClient("https://cluster.kusto.windows.net", { database: "db", table: "table" });
+            const sandbox = sinon.createSandbox();
+            const error = new Error(outcome);
+            let prepared: string | undefined;
+            let cleanupCalls = 0;
+            let extraCleaned = false;
+            class CustomDescriptor extends FileDescriptor {
+                async prepare(props?: IngestionPropertiesInput): Promise<string> {
+                    prepared = await super.prepare(props);
+                    this.size = 4321;
+                    if (outcome === "prepare failure") {
+                        throw error;
+                    }
+                    return prepared;
+                }
+
+                async cleanup(): Promise<void> {
+                    cleanupCalls++;
+                    await extra.cleanup();
+                    extraCleaned = true;
+                    if (delegatesCleanup) {
+                        await super.cleanup();
+                    }
+                    if (outcome === "cleanup failure") {
+                        throw error;
+                    }
+                }
+            }
+            const descriptor = new CustomDescriptor(source.path);
+            const upload = sandbox.stub(client, "uploadToBlobWithRetry").resolves("https://storage.blob.core.windows.net/container/file");
+            const queued = sandbox.stub(client, "ingestFromBlob").resolves();
+            if (outcome === "upload failure") {
+                upload.rejects(error);
+            } else if (outcome === "queue failure") {
+                queued.rejects(error);
+            }
+
+            try {
+                await fs.promises.writeFile(source.path, "value\n123\n");
+                const operation = client.ingestFromFile(descriptor);
+                if (outcome === "success") {
+                    await operation;
+                } else {
+                    await assert.rejects(operation, (actual) => actual === error);
+                }
+
+                assert.strictEqual(cleanupCalls, 1);
+                await assert.rejects(fs.promises.readFile(extra.path), { code: "ENOENT" });
+                assert.ok(prepared);
+                await assert.rejects(fs.promises.readFile(prepared), { code: "ENOENT" });
+                if (queued.called) {
+                    const blob = queued.firstCall.args[0];
+                    assert.ok(blob instanceof BlobDescriptor);
+                    assert.strictEqual(blob.size, 4321);
+                }
+            } finally {
+                sandbox.restore();
+                client.close();
+                await FileDescriptor.prototype.cleanup.call(descriptor);
+                if (!extraCleaned) {
+                    await extra.cleanup();
+                }
+                await source.cleanup();
+            }
+        });
+
+        it("isolates cleanup when asynchronous custom preparations overlap and one rejects after super.prepare()", async () => {
+            const source = await tmpFile({ postfix: ".avro" });
+            const client = new KustoIngestClient("https://cluster.kusto.windows.net", { database: "db", table: "table" });
+            const sandbox = sinon.createSandbox();
+            const input = Buffer.from("value\n123\n");
+            const firstPrepared = sinon.promise<string>();
+            const secondPrepared = sinon.promise<string>();
+            const finishFirst = sinon.promise<void>();
+            const finishSecond = sinon.promise<void>();
+            const error = new Error("Custom preparation failed after creating its file");
+            let preparations = 0;
+            let cleanupCalls = 0;
+            class CustomDescriptor extends FileDescriptor {
+                async prepare(props?: IngestionPropertiesInput): Promise<string> {
+                    const isFirst = preparations++ === 0;
+                    const path = await super.prepare(props);
+                    void (isFirst ? firstPrepared : secondPrepared).resolve(path);
+                    await (isFirst ? finishFirst : finishSecond);
+                    if (isFirst) {
+                        throw error;
+                    }
+                    return path;
+                }
+
+                async cleanup(): Promise<void> {
+                    cleanupCalls++;
+                    await super.cleanup();
+                }
+            }
+            const descriptor = new CustomDescriptor(source.path);
+            sandbox.stub(client, "uploadToBlobWithRetry").callsFake(async (path) => {
+                assert.ok(typeof path === "string");
+                assert.deepStrictEqual(await fs.promises.readFile(path), input);
+                return "https://storage.blob.core.windows.net/container/file";
+            });
+            sandbox.stub(client, "ingestFromBlob").resolves();
+            let first: Promise<unknown> | undefined;
+            let second: Promise<unknown> | undefined;
+
+            try {
+                await fs.promises.writeFile(source.path, input);
+                const legacy = await FileDescriptor.prototype.prepare.call(descriptor);
+                first = assert.rejects(client.ingestFromFile(descriptor), (actual) => actual === error);
+                const firstPath = await firstPrepared;
+                second = client.ingestFromFile(descriptor);
+                const secondPath = await secondPrepared;
+                void finishFirst.resolve(undefined);
+                await first;
+
+                await assert.rejects(fs.promises.readFile(firstPath), { code: "ENOENT" });
+                assert.deepStrictEqual(await fs.promises.readFile(secondPath), input);
+                assert.deepStrictEqual(await fs.promises.readFile(legacy), input);
+                void finishSecond.resolve(undefined);
+                await second;
+
+                await assert.rejects(fs.promises.readFile(secondPath), { code: "ENOENT" });
+                assert.deepStrictEqual(await fs.promises.readFile(legacy), input);
+                assert.strictEqual(cleanupCalls, 2);
+            } finally {
+                if (finishFirst.status === "pending") {
+                    void finishFirst.resolve(undefined);
+                }
+                if (finishSecond.status === "pending") {
+                    void finishSecond.resolve(undefined);
+                }
+                await Promise.allSettled([first, second]);
+                sandbox.restore();
+                client.close();
+                await FileDescriptor.prototype.cleanup.call(descriptor);
+                await source.cleanup();
             }
         });
 
@@ -527,7 +697,7 @@ describe("KustoIngestClient", () => {
                 await assert.rejects(client.ingestFromFile(descriptor), /Empty file/);
                 sandbox.assert.notCalled(upload);
                 sandbox.assert.notCalled(queued);
-                sandbox.assert.notCalled(cleanup);
+                sandbox.assert.calledOnce(cleanup);
                 assert.strictEqual(descriptor.cleanupTmp, undefined);
             } finally {
                 sandbox.restore();

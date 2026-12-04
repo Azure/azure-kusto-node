@@ -7,6 +7,7 @@ import fs from "fs";
 import { file as tmpFile } from "tmp-promise";
 import { PassThrough } from "stream";
 import { pipeline } from "stream/promises";
+import { AsyncLocalStorage } from "async_hooks";
 import { AbstractDescriptor, CompressionType, FileDescriptorBase, shouldCompressFileByExtension } from "./descriptors.js";
 import { IngestionPropertiesInput, shouldCompressFileByFormat } from "./ingestionProperties.js";
 
@@ -16,9 +17,27 @@ export interface PreparedFile {
     readonly cleanup: () => Promise<void>;
 }
 
+interface FilePreparation {
+    readonly descriptor: FileDescriptor;
+    readonly files: Map<string, PreparedFile>;
+    size?: number | null;
+}
+
+// Custom hooks may await and delegate to super; ownership must follow those calls.
+const currentPreparation = new AsyncLocalStorage<FilePreparation>();
+
 const onceCleanup = (cleanup: () => Promise<void>): (() => Promise<void>) => {
     let promise: Promise<void> | undefined;
     return () => (promise ??= cleanup());
+};
+
+const cleanupPreparedFiles = async (files: Map<string, PreparedFile>): Promise<void> => {
+    await Promise.all(
+        [...files.values()].map(async (file) => {
+            await file.cleanup();
+            files.delete(file.path);
+        }),
+    );
 };
 
 /**
@@ -32,6 +51,7 @@ export class FileDescriptor extends AbstractDescriptor implements FileDescriptor
     private readonly _preparedFiles = new Map<string, PreparedFile>();
     private _sizeHint: number | null;
     private _currentSize: number | null;
+    private _sizeHintVersion = 0;
 
     constructor(
         /**
@@ -54,6 +74,11 @@ export class FileDescriptor extends AbstractDescriptor implements FileDescriptor
             set: (value: number | null) => {
                 this._currentSize = value;
                 this._sizeHint = value;
+                this._sizeHintVersion++;
+                const preparation = this._getPreparation();
+                if (preparation) {
+                    preparation.size = value;
+                }
             },
         });
         this.compressionType = compressionType;
@@ -70,6 +95,7 @@ export class FileDescriptor extends AbstractDescriptor implements FileDescriptor
 
     private async _prepareFile(compress: boolean): Promise<PreparedFile> {
         const sizeHint = this._sizeHint;
+        const sizeHintVersion = this._sizeHintVersion;
         const zipped = this.zipped;
         let cleanup: (() => Promise<void>) | undefined;
         try {
@@ -96,7 +122,9 @@ export class FileDescriptor extends AbstractDescriptor implements FileDescriptor
                     await pipeline(input, prefixed, output);
                 }
                 const size = this._getRawSize(bytesRead + input.bytesRead, zipped, sizeHint);
-                this._currentSize = size;
+                if (this._sizeHintVersion === sizeHintVersion) {
+                    this._currentSize = size;
+                }
                 return { path: temporary.path, size, cleanup };
             } finally {
                 await file.close();
@@ -107,16 +135,19 @@ export class FileDescriptor extends AbstractDescriptor implements FileDescriptor
         }
     }
 
+    private _getPreparation(): FilePreparation | undefined {
+        const preparation = currentPreparation.getStore();
+        return preparation?.descriptor === this ? preparation : undefined;
+    }
+
     private _rememberPreparedFile(prepared: PreparedFile): string {
-        this._preparedFiles.set(prepared.path, prepared);
-        this.cleanupTmp = async () => {
-            await Promise.all(
-                [...this._preparedFiles.values()].map(async (file) => {
-                    await file.cleanup();
-                    this._preparedFiles.delete(file.path);
-                }),
-            );
-        };
+        const preparation = this._getPreparation();
+        const files = preparation?.files ?? this._preparedFiles;
+        files.set(prepared.path, prepared);
+        if (preparation) {
+            preparation.size = prepared.size;
+        }
+        this.cleanupTmp = () => cleanupPreparedFiles(this._getPreparation()?.files ?? this._preparedFiles);
         return prepared.path;
     }
 
@@ -127,17 +158,28 @@ export class FileDescriptor extends AbstractDescriptor implements FileDescriptor
         return compress ? this._gzip() : this._rememberPreparedFile(await this._prepareFile(false));
     }
 
-    /** Transfers cleanup ownership from the descriptor to the caller of this preparation. */
+    /** Keeps preparation and cleanup hooks scoped to this upload's SDK resources. */
     async prepareForUpload(ingestionProperties?: IngestionPropertiesInput): Promise<PreparedFile> {
-        const path = await this.prepare(ingestionProperties);
-        const prepared = this._preparedFiles.get(path);
-        if (prepared) {
-            this._preparedFiles.delete(path);
-            return prepared;
-        }
+        const preparation: FilePreparation = { descriptor: this, files: new Map() };
+        const cleanup = onceCleanup(() =>
+            currentPreparation.run(preparation, async () => {
+                try {
+                    await this.cleanup();
+                } finally {
+                    await cleanupPreparedFiles(preparation.files);
+                }
+            }),
+        );
 
-        // Custom prepare() implementations retain their existing size and cleanup contract.
-        return { path, size: this.size, cleanup: onceCleanup(this.cleanup.bind(this)) };
+        return currentPreparation.run(preparation, async () => {
+            try {
+                const path = await this.prepare(ingestionProperties);
+                return { path, size: preparation.size === undefined ? this.size : preparation.size, cleanup };
+            } catch (error) {
+                await cleanup();
+                throw error;
+            }
+        });
     }
 
     async cleanup(): Promise<void> {

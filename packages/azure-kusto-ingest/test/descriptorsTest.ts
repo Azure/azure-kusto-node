@@ -229,6 +229,53 @@ describe("FileDescriptor", () => {
             }
         });
 
+        it.each([
+            { initial: null, updated: 1234 },
+            { initial: 1234, updated: 5678 },
+            { initial: 1234, updated: null },
+            { initial: null, updated: null },
+        ])("keeps an in-flight preparation's size separate from a later assignment of $initial to $updated", async ({ initial, updated }) => {
+            const source = await tmpFile({ postfix: ".avro" });
+            const descriptor = new FileDescriptor(source.path, null, initial);
+            const sandbox = sinon.createSandbox();
+            const input = Buffer.from("value\n123\n");
+            await writeFile(source.path, input);
+            const handle = await fs.promises.open(source.path, "r");
+            const opened = sinon.promise<typeof handle>();
+            sandbox.stub(fs.promises, "open").callThrough().withArgs(source.path, "r").returns(opened);
+
+            try {
+                const operation = descriptor.prepareForUpload();
+                descriptor.size = updated;
+                void opened.resolve(handle);
+                const prepared = await operation;
+
+                try {
+                    assert.strictEqual(prepared.size, initial ?? input.length);
+                    assert.strictEqual(descriptor.size, updated);
+                    assert.deepStrictEqual(await readFile(prepared.path), input);
+                } finally {
+                    await prepared.cleanup();
+                }
+
+                sandbox.restore();
+                const next = await descriptor.prepareForUpload();
+                try {
+                    assert.strictEqual(next.size, updated ?? input.length);
+                    assert.strictEqual(descriptor.size, next.size);
+                } finally {
+                    await next.cleanup();
+                }
+            } finally {
+                sandbox.restore();
+                if (handle.fd !== -1) {
+                    await handle.close();
+                }
+                await descriptor.cleanup();
+                await source.cleanup();
+            }
+        });
+
         it.each([".csv", ".avro"])("removes its own temporary %s file after a stream failure and closes the source", async (extension) => {
             const source = await tmpFile({ postfix: extension });
             const descriptor = new FileDescriptor(source.path);

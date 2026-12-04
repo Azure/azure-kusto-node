@@ -46,6 +46,26 @@ describe("Kcsb", () => {
             assert.strictEqual(blobDescriptor.size, size ?? input.size);
         });
 
+        it.each([CompressionType.None, CompressionType.GZIP])("captures prepared metadata before uploading a %s Blob", async (compressionType) => {
+            const input = new Blob([new Uint8Array(gzipSync("value\n123\n"))]);
+            const descriptor = new FileDescriptor(input, null, null, compressionType);
+            const sourceId = descriptor.sourceId;
+            sandbox.stub(client, "uploadToBlobWithRetry").callsFake(() => {
+                descriptor.size = 1234;
+                descriptor.sourceId = "848aedc3-f0e3-48ba-917b-066725bcd862";
+                return Promise.resolve("https://storage.blob.core.windows.net/container/file");
+            });
+            const queued = sandbox.stub(client, "ingestFromBlob").resolves();
+
+            await client.ingestFromFile(descriptor);
+
+            const blob = queued.firstCall.args[0];
+            assert.ok(blob instanceof BlobDescriptor);
+            assert.strictEqual(blob.size, input.size * (compressionType === CompressionType.None ? 1 : 11));
+            assert.strictEqual(blob.sourceId, sourceId);
+            assert.strictEqual(descriptor.size, 1234);
+        });
+
         it.each([
             { name: "plain", size: null, compressionType: CompressionType.None, format: DataFormat.CSV },
             { name: "positive size hint", size: 1234, compressionType: CompressionType.None, format: DataFormat.CSV },
