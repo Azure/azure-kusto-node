@@ -60,7 +60,7 @@
         "ts-node": "^10.9.2",
         "typescript": "^5.9.3",
         "webpack-cli": "~7.2.3",
-        "webpack-dev-server": "^5.2.7"
+        "webpack-dev-server": "^6.1.0"
     },
     "workspaces": [
         "packages/azure-kusto-data",
