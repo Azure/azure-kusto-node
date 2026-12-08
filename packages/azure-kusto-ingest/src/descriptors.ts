@@ -34,6 +34,24 @@ export abstract class AbstractDescriptor {
     ) {
         this.sourceId = getSourceId(sourceId);
     }
+
+    protected _calculateSize(fileSize: number, compressed: boolean): void {
+        const size = this._getRawSize(fileSize, compressed, this.size);
+        if (!this.size || this.size <= 0) {
+            this.size = size;
+        }
+    }
+
+    protected _getRawSize(fileSize: number, compressed: boolean, sizeHint: number | null): number {
+        if (fileSize <= 0) {
+            throw new Error("Empty file.");
+        }
+        if (sizeHint && sizeHint > 0) {
+            return sizeHint;
+        }
+        const estimatedCompressionModifier = 11;
+        return fileSize * (compressed ? estimatedCompressionModifier : 1);
+    }
 }
 
 export class StreamDescriptor extends AbstractDescriptor {
@@ -97,10 +115,10 @@ export interface FileDescriptorBase {
     getCompressionSuffix: () => string;
 }
 
-export const generateBlobName = (desc: StreamDescriptor | FileDescriptorBase, props: IngestionProperties): string => {
+export const generateBlobName = (desc: StreamDescriptor | FileDescriptorBase, props: IngestionProperties, sourceId = desc.sourceId): string => {
     const extension = desc instanceof StreamDescriptor ? null : `${desc.name ? "__" + desc.name : `${desc.extension ? "." + desc.extension : ""}`}`;
 
     const formatSuffix = props.format ? `.${props.format}` : ".csv";
     const compressionString = desc.getCompressionSuffix();
-    return `${props.database}__${props.table}__${desc.sourceId}${extension || formatSuffix}${compressionString}`;
+    return `${props.database}__${props.table}__${sourceId}${extension || formatSuffix}${compressionString}`;
 };
