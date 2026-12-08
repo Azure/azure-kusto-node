@@ -24,14 +24,12 @@ export class KustoIngestClient extends KustoIngestClientBase {
 
         const props = this._getMergedProps(ingestionProperties);
 
-        const fileToUpload = await descriptor.prepare(ingestionProperties);
-        const blobName = generateBlobName(descriptor, props);
-        const size = descriptor.size;
-        const sourceId = descriptor.sourceId;
+        const prepared = await descriptor.prepareForUpload(ingestionProperties);
+        const blobName = generateBlobName(descriptor, props, prepared.sourceId);
 
-        const blobUri = await this.uploadToBlobWithRetry(fileToUpload, blobName);
+        const blobUri = await this.uploadToBlobWithRetry(prepared.blob, blobName);
 
-        return this.ingestFromBlob(new BlobDescriptor(blobUri, size, sourceId), props);
+        return this.ingestFromBlob(new BlobDescriptor(blobUri, prepared.size, prepared.sourceId), props);
     }
 
     /**

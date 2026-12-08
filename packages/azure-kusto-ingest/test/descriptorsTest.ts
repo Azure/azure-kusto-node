@@ -205,6 +205,53 @@ describe("FileDescriptor", () => {
             }
         });
 
+        it.each([true, false])("preserves custom callbacks registered before preparation: %s", async (registerBefore) => {
+            const source = await tmpFile({ postfix: ".avro" });
+            const extra = await tmpFile();
+            const descriptor = new FileDescriptor(source.path);
+            let extraCleaned = false;
+            let callbackCalls = 0;
+            const register = () => {
+                const previous = descriptor.cleanupTmp;
+                descriptor.cleanupTmp = async () => {
+                    callbackCalls++;
+                    await previous?.();
+                    await extra.cleanup();
+                    extraCleaned = true;
+                };
+            };
+
+            try {
+                await writeFile(source.path, "value\n123\n");
+                if (registerBefore) {
+                    register();
+                }
+                const prepared = await descriptor.prepare();
+                if (!registerBefore) {
+                    register();
+                }
+
+                if (registerBefore) {
+                    await descriptor.cleanup();
+                } else {
+                    const cleanup = descriptor.cleanupTmp;
+                    assert.ok(cleanup);
+                    await cleanup();
+                }
+
+                assert.strictEqual(callbackCalls, 1);
+                await assert.rejects(readFile(prepared), { code: "ENOENT" });
+                await assert.rejects(readFile(extra.path), { code: "ENOENT" });
+            } finally {
+                descriptor.cleanupTmp = undefined;
+                await descriptor.cleanup();
+                if (!extraCleaned) {
+                    await extra.cleanup();
+                }
+                await source.cleanup();
+            }
+        });
+
         it.each([null, 3])("distinguishes a calculated size from a subsequently assigned hint %s on reuse", async (hint) => {
             const source = await tmpFile({ postfix: ".avro" });
             const descriptor = new FileDescriptor(source.path);
@@ -352,11 +399,17 @@ describe("FileDescriptor", () => {
         });
 
         it.each([
-            { extension: ".csv", compress: true },
-            { extension: ".avro", compress: false },
-        ])("preserves a complete one-shot zero-stat $extension read", async ({ extension, compress }) => {
+            { extension: ".csv", compress: true, customGzip: false },
+            { extension: ".avro", compress: false, customGzip: false },
+            { extension: ".csv", compress: true, customGzip: true },
+        ])("preserves a complete one-shot zero-stat $extension read (custom gzip: $customGzip)", async ({ extension, compress, customGzip }) => {
             const source = await tmpFile({ postfix: extension });
-            const descriptor = new FileDescriptor(source.path);
+            class CustomDescriptor extends FileDescriptor {
+                async _gzip(): Promise<string> {
+                    return super._gzip();
+                }
+            }
+            const descriptor = customGzip ? new CustomDescriptor(source.path) : new FileDescriptor(source.path);
             const sandbox = sinon.createSandbox();
             const payload = Buffer.from("9223372036854775807\n");
             await writeFile(source.path, payload);
@@ -368,6 +421,7 @@ describe("FileDescriptor", () => {
                 sandbox.stub(fs, "stat").callThrough().withArgs(source.path).yields(null, stats);
                 sandbox.stub(fs.promises, "open").withArgs(source.path, "r").resolves(input);
                 sandbox.stub(input, "createReadStream").returns(fs.createReadStream(source.path, { fd: input.fd, autoClose: false, start: payload.length }));
+                sandbox.stub(fs, "createReadStream").callThrough().withArgs(source.path).throws(new Error("Cannot reopen a one-shot input"));
 
                 const prepared = await descriptor.prepare();
                 const content = await readFile(prepared);

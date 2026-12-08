@@ -7,8 +7,8 @@ import assert from "assert";
 import IngestClient from "../src/ingestClient.browser.js";
 import sinon from "sinon";
 import { BlobDescriptor, CompressionType } from "../src/descriptors.js";
-import { FileDescriptor } from "../src/fileDescriptor.browser.js";
-import { DataFormat } from "../src/ingestionProperties.js";
+import { FileDescriptor, PreparedBlob } from "../src/fileDescriptor.browser.js";
+import { DataFormat, IngestionPropertiesInput } from "../src/ingestionProperties.js";
 import { gunzipSync, gzipSync } from "zlib";
 import pako from "pako";
 
@@ -64,6 +64,115 @@ describe("Kcsb", () => {
             assert.strictEqual(blob.size, input.size * (compressionType === CompressionType.None ? 1 : 11));
             assert.strictEqual(blob.sourceId, sourceId);
             assert.strictEqual(descriptor.size, 1234);
+        });
+
+        it.each([false, true])("keeps overlapping browser preparations' metadata separate (wrapped prepare: %s)", async (wrapped) => {
+            const input = new Blob(["value\n123\n"]);
+            const content = await input.arrayBuffer();
+            const descriptor = new FileDescriptor(input, null, 1234);
+            const sourceIds = [descriptor.sourceId, "848aedc3-f0e3-48ba-917b-066725bcd862"];
+            const release = [sinon.promise<ArrayBuffer>(), sinon.promise<ArrayBuffer>()];
+            if (wrapped) {
+                sandbox.spy(descriptor, "prepare");
+            }
+            const read = sandbox.stub(input, "arrayBuffer");
+            read.onFirstCall().returns(release[0]);
+            read.onSecondCall().returns(release[1]);
+            sandbox.stub(client, "uploadToBlobWithRetry").resolves("https://storage.blob.core.windows.net/container/file");
+            const queued = sandbox.stub(client, "ingestFromBlob").resolves();
+            const operations: Promise<unknown>[] = [];
+
+            try {
+                operations.push(client.ingestFromFile(descriptor));
+                descriptor.size = 5678;
+                descriptor.sourceId = sourceIds[1];
+                operations.push(client.ingestFromFile(descriptor));
+                for (const gate of release) {
+                    void gate.resolve(content);
+                }
+                await Promise.all(operations);
+
+                for (let index = 0; index < operations.length; index++) {
+                    const blob = queued.getCall(index).args[0];
+                    assert.ok(blob instanceof BlobDescriptor);
+                    assert.strictEqual(blob.size, index === 0 ? 1234 : 5678);
+                    assert.strictEqual(blob.sourceId, sourceIds[index]);
+                }
+            } finally {
+                for (const gate of release) {
+                    if (gate.status === "pending") {
+                        void gate.resolve(content);
+                    }
+                }
+                await Promise.allSettled(operations);
+            }
+        });
+
+        it.each([false, true])("preserves legacy custom browser preparation and its assigned metadata (delegating: %s)", async (delegates) => {
+            const input = new Blob(["value\n123\n"]);
+            const sourceId = "848aedc3-f0e3-48ba-917b-066725bcd862";
+            class CustomDescriptor extends FileDescriptor {
+                async prepare(props?: IngestionPropertiesInput): Promise<Blob> {
+                    const prepared = delegates ? await super.prepare(props) : input;
+                    this.size = 4321;
+                    this.sourceId = sourceId;
+                    return prepared;
+                }
+            }
+            const descriptor = new CustomDescriptor(input);
+            const prepare = sandbox.spy(descriptor, "prepare");
+            sandbox.stub(client, "uploadToBlobWithRetry").resolves("https://storage.blob.core.windows.net/container/file");
+            const queued = sandbox.stub(client, "ingestFromBlob").resolves();
+
+            await client.ingestFromFile(descriptor);
+
+            sandbox.assert.calledOnce(prepare);
+            sandbox.assert.calledOn(prepare, descriptor);
+            const blob = queued.firstCall.args[0];
+            assert.ok(blob instanceof BlobDescriptor);
+            assert.strictEqual(blob.size, 4321);
+            assert.strictEqual(blob.sourceId, sourceId);
+        });
+
+        it("honors operation-owned metadata returned by custom asynchronous browser preparations", async () => {
+            const input = new Blob(["value\n123\n"]);
+            const release = [sinon.promise<void>(), sinon.promise<void>()];
+            const sourceIds = ["848aedc3-f0e3-48ba-917b-066725bcd862", "c0f1ccbb-520d-43e5-a292-09eb97399297"];
+            let preparations = 0;
+            class CustomDescriptor extends FileDescriptor {
+                async prepareForUpload(): Promise<PreparedBlob> {
+                    const index = preparations++;
+                    await release[index];
+                    return { blob: input, size: index === 0 ? 1234 : 5678, sourceId: sourceIds[index] };
+                }
+            }
+            const descriptor = new CustomDescriptor(input);
+            const upload = sandbox.stub(client, "uploadToBlobWithRetry").resolves("https://storage.blob.core.windows.net/container/file");
+            const queued = sandbox.stub(client, "ingestFromBlob").resolves();
+            const operations: Promise<unknown>[] = [];
+
+            try {
+                operations.push(client.ingestFromFile(descriptor), client.ingestFromFile(descriptor));
+                for (const gate of release) {
+                    void gate.resolve(undefined);
+                }
+                await Promise.all(operations);
+
+                for (let index = 0; index < operations.length; index++) {
+                    const blob = queued.getCall(index).args[0];
+                    assert.ok(blob instanceof BlobDescriptor);
+                    assert.strictEqual(blob.size, index === 0 ? 1234 : 5678);
+                    assert.strictEqual(blob.sourceId, sourceIds[index]);
+                    assert.ok(upload.getCall(index).args[1].includes(sourceIds[index]));
+                }
+            } finally {
+                for (const gate of release) {
+                    if (gate.status === "pending") {
+                        void gate.resolve(undefined);
+                    }
+                }
+                await Promise.allSettled(operations);
+            }
         });
 
         it.each([

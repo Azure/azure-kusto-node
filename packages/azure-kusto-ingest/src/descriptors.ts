@@ -115,10 +115,10 @@ export interface FileDescriptorBase {
     getCompressionSuffix: () => string;
 }
 
-export const generateBlobName = (desc: StreamDescriptor | FileDescriptorBase, props: IngestionProperties): string => {
+export const generateBlobName = (desc: StreamDescriptor | FileDescriptorBase, props: IngestionProperties, sourceId = desc.sourceId): string => {
     const extension = desc instanceof StreamDescriptor ? null : `${desc.name ? "__" + desc.name : `${desc.extension ? "." + desc.extension : ""}`}`;
 
     const formatSuffix = props.format ? `.${props.format}` : ".csv";
     const compressionString = desc.getCompressionSuffix();
-    return `${props.database}__${props.table}__${desc.sourceId}${extension || formatSuffix}${compressionString}`;
+    return `${props.database}__${props.table}__${sourceId}${extension || formatSuffix}${compressionString}`;
 };
