@@ -422,6 +422,14 @@ describe("KustoClient", () => {
             };
             await client.executeStreamingIngest("db2", "Table", undefined, "csvMap", null, "bloby");
         });
+        it.concurrent("Should encode endpoint components", async () => {
+            const client = new KustoClient("Data Source=https://cluster.kusto.windows.net");
+            client._doRequest = (endpoint) => {
+                assert.ok(endpoint.endsWith("/v1/rest/ingest/db%2F2/My%20Table%3Fx?streamFormat=csv&mappingName=m%26a%3Db"), endpoint);
+                return Promise.resolve(new KustoResponseDataSetV2([]));
+            };
+            await client.executeStreamingIngest("db/2", "My Table?x", Readable.from(""), "csv", "m&a=b");
+        });
     });
     describe("request errors", () => {
         const rejectWith = (client: KustoClient, status: number, data: unknown) => {
