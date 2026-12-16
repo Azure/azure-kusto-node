@@ -119,9 +119,10 @@ export class KustoClient {
         blob?: string,
         clientRequestId?: string,
     ): Promise<KustoResponseDataSet> {
-        let endpoint = `${this.endpoints[ExecutionType.Ingest]}/${this.getDb(db)}/${table}?streamFormat=${streamFormat}`;
+        const enc = encodeURIComponent;
+        let endpoint = `${this.endpoints[ExecutionType.Ingest]}/${enc(this.getDb(db))}/${enc(table)}?streamFormat=${enc(String(streamFormat))}`;
         if (mappingName != null) {
-            endpoint += `&mappingName=${mappingName}`;
+            endpoint += `&mappingName=${enc(mappingName)}`;
         }
 
         if (blob) {

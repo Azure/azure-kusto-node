@@ -1,10 +1,6 @@
 name: release
 permissions:
-  checks: write
-  pull-requests: write
-  packages: write
-  deployments: write
-  contents: write
+  contents: write # Required to create the GitHub release
   id-token: write # Required for OIDC authentication
 
 on:
@@ -17,6 +13,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: "22.x"
@@ -34,7 +32,7 @@ jobs:
           npm pack --workspace azure-kusto-data --pack-destination packages/azure-kusto-data
           npm pack --workspace azure-kusto-ingest --pack-destination packages/azure-kusto-ingest
       - name: Github Release
-        uses: docker://antonyurchenko/git-release:latest
+        uses: docker://antonyurchenko/git-release@sha256:71289f84eee8ff122c45b84a43bc976d2be01b179649698e5a9b6f4073cfdb08 # v7.0.0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
