@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Queued file ingestion now rejects empty files on Node.js and in browsers before compression or upload, even when a positive size hint is supplied.
+- Browser queued ingestion now preserves raw-size hints and estimates the raw size of already-compressed files. Uncompressed binary files retain their actual byte size on both platforms. Prepared browser data and metadata stay paired across overlapping Blob reads and uploads.
+- Browser Blob-read and compression failures now propagate instead of silently uploading the original input.
+- Queued ingestion now preserves the final storage-upload error after exhausting container retries.
+- Node.js queued ingestion now preserves and counts complete file input before upload instead of trusting filesystem size metadata. Each ingestion owns its raw-size hint, source ID, prepared files, and cleanup, including when asynchronous custom hooks delegate to the SDK or fail. In-flight preparation no longer overwrites a newer size assignment.
+- Custom Node.js `_gzip()` hooks retain source-size calculation, and preparation no longer overwrites custom `cleanupTmp` callbacks.
+
+### Changed
+
+- Node.js queued ingestion now prepares uncompressed and already-compressed files in temporary storage as well, adding full-file disk I/O to keep retries and size accounting consistent.
+- Browser `prepareForUpload()` can return a prepared Blob with its own metadata. Legacy custom `prepare()` hooks remain supported; asynchronous overrides sharing a descriptor concurrently should implement `prepareForUpload()` to return operation-owned metadata.
+
 ## [8.0.1] - 2026-11-26
 
 ### Changed
