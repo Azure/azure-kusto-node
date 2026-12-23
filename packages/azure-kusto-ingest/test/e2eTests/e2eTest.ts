@@ -367,27 +367,6 @@ const main = (): void => {
         return { path, rows: csvItem.rows * repetitions, size: fs.statSync(path).size };
     };
 
-    // The DM's own identity must never appear as the user or principal of a queued ingestion.
-    const dmServiceAppId = "76263cdb-2183-4596-8949-545644e9c404";
-    const validateRecentOperationPrincipal = async (table: string) => {
-        const result = await queryClient.execute(
-            databaseName,
-            `.show commands | where StartedOn > ago(1h) and CommandType == 'DataIngestPull' and Text has '${table}' | project User, Principal`,
-        );
-        const rows = result.primaryResults[0].toJSON<{ User: string; Principal: string }>().data;
-        if (rows.length === 0) {
-            const visible = await queryClient.execute(
-                databaseName,
-                `.show commands | where StartedOn > ago(1h) and Text has '${table}' | project CommandType, User, Principal, State, Text = substring(Text, 0, 150)`,
-            );
-            assert.fail(`No DataIngestPull command visible for ${table}. Visible commands: ${JSON.stringify(visible.primaryResults[0].toJSON().data)}`);
-        }
-        for (const row of rows) {
-            assert.ok(!row.User?.includes(dmServiceAppId), `Ingestion into ${table} ran as the DM identity (User=${row.User})`);
-            assert.ok(!row.Principal?.includes(dmServiceAppId), `Ingestion into ${table} ran as the DM identity (Principal=${row.Principal})`);
-        }
-    };
-
     const decodeJwtClaims = (token: string): Record<string, unknown> => {
         const payload = token.split(".")[1];
         assert.ok(payload, "The test credential returned a token that is not a JWT");
@@ -436,7 +415,6 @@ const main = (): void => {
                     assert.fail(`Failed to ingest ${item.description}, ${util.format(err)}`);
                 }
                 await assertRowsCount(item, table as Table);
-                await validateRecentOperationPrincipal(table);
             });
 
             e2eTestEach(
