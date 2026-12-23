@@ -30,6 +30,20 @@ describe("FileDescriptor", () => {
 
             assert.match(blobName, new RegExp("db__table[\\w-]+events\\.json\\.gz"));
         });
+        it.concurrent.each([
+            { file: "./data/events.json.gz", format: DataFormat.JSON },
+            { file: "./data/events.csv.zip", format: DataFormat.CSV },
+            { file: "./data/events.parquet", format: DataFormat.PARQUET },
+            { file: "./data/events.avro", format: DataFormat.AVRO },
+            { file: "./data/events.orc", format: DataFormat.ORC },
+            { file: "./data/events.bin", format: DataFormat.PARQUET },
+        ])("does not add a .gz suffix when the file is not gzipped by the client ($file, $format)", ({ file, format }) => {
+            const desc = new IngestionDescriptors.FileDescriptor(file);
+            const props = new IngestionProperties({ database: "db", table: "table", format });
+            const blobName = generateBlobName(desc, props);
+
+            assert.ok(blobName.endsWith(`__${desc.name}`), `unexpected blob name ${blobName}`);
+        });
         it.concurrent("generate blob name for stream descriptor", () => {
             const desc = new IngestionDescriptors.StreamDescriptor(new Readable());
             const props = new IngestionProperties({ database: "db", table: "table", format: DataFormat.JSON });

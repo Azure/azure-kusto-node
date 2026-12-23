@@ -97,6 +97,25 @@ describe("runSetupTasks", () => {
         assert.strictEqual(active, 0);
     });
 
+    it("honors a custom concurrency", async () => {
+        const gate = deferred();
+        const items = Array.from({ length: 9 }, (_, i) => i);
+        const started: number[] = [];
+        const setup = runSetupTasks(
+            items,
+            async (item) => {
+                started.push(item);
+                await gate.promise;
+            },
+            8,
+        );
+
+        assert.deepStrictEqual(started, items.slice(0, 8));
+        gate.resolve();
+        await setup;
+        assert.deepStrictEqual(started, items);
+    });
+
     it("drains the current batch before rejecting and does not start another batch", async () => {
         const gate = deferred();
         const failure = new Error("Table setup failed");

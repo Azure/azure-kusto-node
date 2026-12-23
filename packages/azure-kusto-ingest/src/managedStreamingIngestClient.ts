@@ -19,6 +19,16 @@ const maxStreamSize = 1024 * 1024 * 4;
 const attemptCount = 3;
 const ingestPrefix = "https://ingest-";
 
+// Kusto reports permanent failures via the OneApiError "@permanent" flag, which azure-kusto-data surfaces
+// on KustoApiError.error. A top-level flag is also honored for errors that carry the OneApiError body directly.
+const isPermanentError = (err: unknown): boolean => {
+    if (err === null || typeof err !== "object") {
+        return false;
+    }
+    const candidate = err as { "@permanent"?: unknown; error?: { "@permanent"?: unknown } | null };
+    return candidate["@permanent"] === true || candidate.error?.["@permanent"] === true;
+};
+
 class KustoManagedStreamingIngestClient extends AbstractKustoClient {
     private streamingIngestClient: StreamingIngestClient;
     private queuedIngestClient: IngestClient;
@@ -169,8 +179,7 @@ class KustoManagedStreamingIngestClient extends AbstractKustoClient {
 
                     return await this.streamingIngestClient.ingestFromStream(descriptor as StreamDescriptor, props, sourceId);
                 } catch (err: unknown) {
-                    const oneApiError = err as { "@permanent"?: boolean };
-                    if (oneApiError["@permanent"]) {
+                    if (isPermanentError(err)) {
                         throw err;
                     }
                     await retry.backoff();

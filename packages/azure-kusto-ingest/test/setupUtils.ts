@@ -10,8 +10,7 @@ export const createSetupGate = (initialize: () => Promise<void>): (() => Promise
     return () => (setupPromise ??= Promise.resolve().then(initialize));
 };
 
-export const runSetupTasks = async <T>(items: readonly T[], initialize: (item: T) => Promise<void>): Promise<void> => {
-    const concurrency = 4;
+export const runSetupTasks = async <T>(items: readonly T[], initialize: (item: T) => Promise<void>, concurrency = 4): Promise<void> => {
     for (let start = 0; start < items.length; start += concurrency) {
         const results = await Promise.allSettled(items.slice(start, start + concurrency).map(async (item) => initialize(item)));
         const failure = results.find((result): result is PromiseRejectedResult => result.status === "rejected");

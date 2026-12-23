@@ -9,6 +9,7 @@ import {
     CloudSettings,
     KustoConnectionStringBuilder as ConnectionStringBuilder,
     KustoConnectionStringBuilder,
+    KustoDataErrors,
 } from "azure-kusto-data";
 import {
     IngestClient,
@@ -31,9 +32,10 @@ import { createSetupGate, retryManagementCommand, runSetupTasks } from "../setup
 import { AzureCliCredential } from "@azure/identity";
 import assert from "assert";
 import fs, { ReadStream } from "fs";
+import os from "os";
 import util from "util";
 import { v4 as uuidv4 } from "uuid";
-import { basename, dirname } from "path";
+import { basename, dirname, join } from "path";
 import sinon from "sinon";
 import { fileURLToPath } from "url";
 import { ContainerClient } from "@azure/storage-blob";
@@ -144,6 +146,14 @@ const main = (): void => {
             ingestionMappingColumns: columnMapping,
             flushImmediately: true,
         });
+    // The binary fixtures use the table's column names, so they ingest without a mapping.
+    const ingestionPropertiesWithFormat = (format: DataFormat) => (t: string) =>
+        new IngestionProperties({
+            database: databaseName,
+            table: t,
+            format,
+            flushImmediately: true,
+        });
 
     const testItems = [
         new TestDataItem("csv", getTestResourcePath("dataset.csv"), 10, ingestionPropertiesWithoutMapping),
@@ -153,18 +163,27 @@ const main = (): void => {
         new TestDataItem("json_gz_with_mapping_ref", getTestResourcePath("dataset_gzip.json.gz"), 2, ingestionPropertiesWithMappingReference),
         new TestDataItem("json_with_mapping", getTestResourcePath("dataset.json"), 2, ingestionPropertiesWithColumnMapping, false),
         new TestDataItem("json_gz_with_mapping", getTestResourcePath("dataset_gzip.json.gz"), 2, ingestionPropertiesWithColumnMapping, false),
+        new TestDataItem("tsv", getTestResourcePath("dataset.tsv"), 10, ingestionPropertiesWithFormat(DataFormat.TSV)),
+        new TestDataItem("parquet", getTestResourcePath("dataset.parquet"), 10, ingestionPropertiesWithFormat(DataFormat.PARQUET)),
+        new TestDataItem("avro", getTestResourcePath("dataset.avro"), 10, ingestionPropertiesWithFormat(DataFormat.AVRO)),
+        new TestDataItem("orc", getTestResourcePath("dataset.orc"), 10, ingestionPropertiesWithFormat(DataFormat.ORC)),
+        // ZIP archives are not streaming-capable (the .NET E2E suite also queues them only).
+        new TestDataItem("csv_zip", getTestResourcePath("dataset.csv.zip"), 10, ingestionPropertiesWithoutMapping, false),
+        new TestDataItem("csv_folder_zip", getTestResourcePath("dataset_folder.csv.zip"), 20, ingestionPropertiesWithoutMapping, false),
     ] as const;
 
     const streamingTestItems = testItems.filter((item) => item.testOnStreamingIngestion);
     const tables = [
         { name: "queued_file", items: testItems },
         { name: "queued_stream", items: testItems },
+        { name: "queued_blob", items: testItems },
         { name: "streaming_file", items: streamingTestItems },
         { name: "streaming_stream", items: streamingTestItems },
         { name: "streaming_blob", items: streamingTestItems },
         { name: "managed_file", items: streamingTestItems },
         { name: "managed_mocked_file", items: streamingTestItems },
         { name: "managed_stream", items: streamingTestItems },
+        { name: "managed_blob", items: streamingTestItems },
         { name: "status_table", items: testItems },
     ] as const;
 
@@ -173,8 +192,21 @@ const main = (): void => {
     const testSuffix = `_node_e2e_${new Date().getTime()}_${Math.floor(Math.random() * 100000)}`;
     const tableWithItems = tables.flatMap(({ name, items }) => items.map((item) => `${name}_${item.description}`)) as Table[];
     const tableNames = Object.fromEntries(tableWithItems.map((t) => [t, t + testSuffix])) as Record<Table, string>;
+    const scenarioTables = [
+        "managed_permanent_error",
+        "managed_streaming_disabled",
+        "managed_size_small",
+        "managed_size_large",
+        "managed_concurrent_stream",
+        "managed_parallel_file",
+    ] as const;
+    const scenarioTableNames = Object.fromEntries(scenarioTables.map((t) => [t, t + testSuffix])) as Record<(typeof scenarioTables)[number], string>;
+    const allTableNames = [...Object.values(tableNames), ...Object.values(scenarioTableNames)];
+    const streamingDisabledTables = new Set([scenarioTableNames.managed_streaming_disabled]);
 
     const hookTimeoutMs = 240000;
+    // Each setup batch takes about 10 seconds (mostly the DM policy refresh), so keep the batch count low.
+    const setupConcurrency = 16;
     const createManagementExecutor = () => {
         // Leave time for pending requests and backoff to settle before the hook times out.
         const abortSignal = AbortSignal.timeout(hookTimeoutMs - 30000);
@@ -188,31 +220,36 @@ const main = (): void => {
 
     const initializeTables = async () => {
         const executeManagement = createManagementExecutor();
-        await runSetupTasks(Object.values(tableNames), async (table) => {
-            try {
-                await executeManagement(queryClient, databaseName, `.create-merge table ${table} ${tableColumns}`);
-                await executeManagement(queryClient, databaseName, `.alter table ${table} policy streamingingestion enable`);
+        await runSetupTasks(
+            allTableNames,
+            async (table) => {
                 try {
-                    await executeManagement(
-                        queryClient,
-                        databaseName,
-                        `.alter table ${table} policy ingestionbatching @'{"MaximumBatchingTimeSpan":"00:00:10", "MaximumNumberOfItems": 500, "MaximumRawDataSizeMB": 1024}'`,
-                    );
-                    await executeManagement(
-                        dmKustoClient,
-                        KustoConnectionStringBuilder.DefaultDatabaseName,
-                        `.refresh database '${databaseName}' table '${table}' cache ingestionbatchingpolicy`,
-                    );
-                } catch (err) {
-                    console.error("Failed refreshing policies from DM: " + util.format(err));
-                }
+                    const streamingPolicy = streamingDisabledTables.has(table) ? "disable" : "enable";
+                    await executeManagement(queryClient, databaseName, `.create-merge table ${table} ${tableColumns}`);
+                    await executeManagement(queryClient, databaseName, `.alter table ${table} policy streamingingestion ${streamingPolicy}`);
+                    try {
+                        await executeManagement(
+                            queryClient,
+                            databaseName,
+                            `.alter table ${table} policy ingestionbatching @'{"MaximumBatchingTimeSpan":"00:00:10", "MaximumNumberOfItems": 500, "MaximumRawDataSizeMB": 1024}'`,
+                        );
+                        await executeManagement(
+                            dmKustoClient,
+                            KustoConnectionStringBuilder.DefaultDatabaseName,
+                            `.refresh database '${databaseName}' table '${table}' cache ingestionbatchingpolicy`,
+                        );
+                    } catch (err) {
+                        console.error("Failed refreshing policies from DM: " + util.format(err));
+                    }
 
-                console.log("Create table ingestion mapping");
-                await executeManagement(queryClient, databaseName, `.create-or-alter table ${table} ingestion json mapping '${mappingName}' '${mapping}'`);
-            } catch (err) {
-                throw Object.assign(new Error(`Failed to initialize table ${table} in ${databaseName}: ${util.format(err)}`), { cause: err });
-            }
-        });
+                    console.log("Create table ingestion mapping");
+                    await executeManagement(queryClient, databaseName, `.create-or-alter table ${table} ingestion json mapping '${mappingName}' '${mapping}'`);
+                } catch (err) {
+                    throw Object.assign(new Error(`Failed to initialize table ${table} in ${databaseName}: ${util.format(err)}`), { cause: err });
+                }
+            },
+            setupConcurrency,
+        );
         await executeManagement(queryClient, databaseName, ".clear database cache streamingingestion schema");
     };
 
@@ -224,7 +261,7 @@ const main = (): void => {
         try {
             await ensureSetup().catch(() => undefined);
             const executeManagement = createManagementExecutor();
-            const cmd = ".drop tables (" + Object.values(tableNames).toString() + ") ifexists";
+            const cmd = ".drop tables (" + allTableNames.toString() + ") ifexists";
             await executeManagement(queryClient, databaseName, cmd);
         } finally {
             queryClient.close();
@@ -236,6 +273,95 @@ const main = (): void => {
             streamStub.restore();
         }
     }, hookTimeoutMs);
+
+    const openItemStream = (item: TestDataItem): ReadStream | StreamDescriptor => {
+        const stream = fs.createReadStream(item.path);
+        if (item.path.endsWith(".gz")) {
+            return new StreamDescriptor(stream, null, CompressionType.GZIP);
+        }
+        if (item.path.endsWith(".zip")) {
+            return new StreamDescriptor(stream, null, CompressionType.ZIP);
+        }
+        return stream;
+    };
+
+    let exportContainer: Promise<ContainerClient> | undefined;
+    const getExportContainer = () =>
+        (exportContainer ??= dmKustoClient.execute(databaseName, ".show export containers").then((result) => {
+            const container = result.primaryResults?.[0]?.toJSON<{ StorageRoot: string }>().data[0]?.StorageRoot;
+            if (!container) {
+                throw new Error("Failed to get export containers");
+            }
+            return new ContainerClient(container);
+        }));
+
+    // Uploads with the Kusto-issued SAS container, so no static storage credentials are needed.
+    const uploadToExportContainer = async (path: string): Promise<string> => {
+        const blockBlobClient = (await getExportContainer()).getBlockBlobClient(uuidv4() + basename(path));
+        const response = await blockBlobClient.uploadFile(path);
+        if (response.errorCode) {
+            assert.fail(`Failed to upload blob ${JSON.stringify(response)}`);
+        }
+        return blockBlobClient.url;
+    };
+
+    const isPermanentKustoError = (err: unknown) => err instanceof KustoDataErrors.KustoApiError && err.isPermanent;
+
+    // Streaming returns the raw service response; queued ingestion returns an IngestionResult.
+    const isQueuedResult = (result: unknown) => typeof (result as Partial<IngestionResult> | null)?.getIngestionStatusCollection === "function";
+
+    const csvItem = testItems[0];
+    const csvProps = (table: string) => csvItem.ingestionPropertiesCallback(table);
+
+    const writeRepeatedCsv = (directory: string, name: string, repetitions: number) => {
+        const content = fs.readFileSync(csvItem.path, "utf8").trimEnd() + "\n";
+        const path = join(directory, name);
+        fs.writeFileSync(path, content.repeat(repetitions));
+        return { path, rows: csvItem.rows * repetitions, size: fs.statSync(path).size };
+    };
+
+    // The DM's own identity must never appear as the user or principal of a queued ingestion.
+    const dmServiceAppId = "76263cdb-2183-4596-8949-545644e9c404";
+    const validateRecentOperationPrincipal = async (table: string) => {
+        const result = await queryClient.execute(
+            databaseName,
+            `.show commands | where StartedOn > ago(1h) and CommandType == 'DataIngestPull' and Text has '${table}' | project User, Principal`,
+        );
+        const rows = result.primaryResults[0].toJSON<{ User: string; Principal: string }>().data;
+        if (rows.length === 0) {
+            console.log(`No DataIngestPull command visible for ${table}; skipping principal validation`);
+        }
+        for (const row of rows) {
+            assert.ok(!row.User?.includes(dmServiceAppId), `Ingestion into ${table} ran as the DM identity (User=${row.User})`);
+            assert.ok(!row.Principal?.includes(dmServiceAppId), `Ingestion into ${table} ran as the DM identity (Principal=${row.Principal})`);
+        }
+    };
+
+    const decodeJwtClaims = (token: string): Record<string, unknown> => {
+        const payload = token.split(".")[1];
+        assert.ok(payload, "The test credential returned a token that is not a JWT");
+        return JSON.parse(Buffer.from(payload, "base64url").toString("utf8")) as Record<string, unknown>;
+    };
+
+    // The principal the tests authenticate as, in the FQN format used by `.show database principals`.
+    const getExpectedPrincipal = async (): Promise<string> => {
+        if (process.env.E2E_EXPECTED_PRINCIPAL) {
+            return process.env.E2E_EXPECTED_PRINCIPAL;
+        }
+        if (appId && appKey && tenantId) {
+            return `aadapp=${appId};${tenantId}`;
+        }
+        const token = await cred.getToken(`${new URL(ecs).origin}/.default`);
+        assert.ok(token, "Failed to get a token for the engine");
+        const claims = decodeJwtClaims(token.token);
+        const tid = claims.tid as string | undefined;
+        // App-only tokens have idtyp=app (v2) or no delegated scopes (v1).
+        const isApp = claims.idtyp === "app" || (claims.idtyp === undefined && claims.scp === undefined);
+        const id = (isApp ? (claims.appid ?? claims.azp) : claims.oid) as string | undefined;
+        assert.ok(id && tid, `Could not derive the test principal from the token claims (${Object.keys(claims).join(", ")}); set E2E_EXPECTED_PRINCIPAL`);
+        return `${isApp ? "aadapp" : "aaduser"}=${id};${tid}`;
+    };
+
     describe(`E2E Tests`, () => {
         describe("cloud info", () => {
             it.concurrent("cloud info 404", async () => {
@@ -255,6 +381,23 @@ const main = (): void => {
                 const table = tableNames[("queued_file" + "_" + item.description) as Table];
                 try {
                     await ingestClient.ingestFromFile(item.path, item.ingestionPropertiesCallback(table));
+                } catch (err) {
+                    assert.fail(`Failed to ingest ${item.description}, ${util.format(err)}`);
+                }
+                await assertRowsCount(item, table as Table);
+                await validateRecentOperationPrincipal(table);
+            });
+
+            it.concurrent.each(
+                testItems.map((i) => {
+                    return { item: i };
+                }),
+            )("ingestFromBlob_$item.description", async ({ item }) => {
+                await ensureSetup();
+                const blobUrl = await uploadToExportContainer(item.path);
+                const table = tableNames[("queued_blob" + "_" + item.description) as Table];
+                try {
+                    await ingestClient.ingestFromBlob(blobUrl, item.ingestionPropertiesCallback(table));
                 } catch (err) {
                     assert.fail(`Failed to ingest ${item.description}, ${util.format(err)}`);
                 }
@@ -298,10 +441,7 @@ const main = (): void => {
                 }),
             )("ingestFromStream_$item.description", async ({ item }) => {
                 await ensureSetup();
-                let stream: ReadStream | StreamDescriptor = fs.createReadStream(item.path);
-                if (item.path.endsWith("gz")) {
-                    stream = new StreamDescriptor(stream, null, CompressionType.GZIP);
-                }
+                const stream = openItemStream(item);
                 const table = tableNames[("queued_stream" + "_" + item.description) as Table];
                 try {
                     await ingestClient.ingestFromStream(stream, item.ingestionPropertiesCallback(table));
@@ -334,10 +474,7 @@ const main = (): void => {
                 }),
             )("ingestFromStream_$item.description", async ({ item }) => {
                 await ensureSetup();
-                let stream: ReadStream | StreamDescriptor = fs.createReadStream(item.path);
-                if (item.path.endsWith("gz")) {
-                    stream = new StreamDescriptor(stream, null, CompressionType.GZIP);
-                }
+                const stream = openItemStream(item);
                 const table = tableNames[("streaming_stream" + "_" + item.description) as Table];
                 try {
                     await streamingIngestClient.ingestFromStream(stream, item.ingestionPropertiesCallback(table));
@@ -353,21 +490,10 @@ const main = (): void => {
                 }),
             )("ingestFromBlob_$item.description", async ({ item }) => {
                 await ensureSetup();
-                const blobName = uuidv4() + basename(item.path);
-                const result = await dmKustoClient.execute(databaseName, ".show export containers");
-                const container = result.primaryResults?.[0]?.toJSON<{ StorageRoot: string }>().data[0].StorageRoot;
-                if (!container) {
-                    assert.fail("Failed to get export containers");
-                }
-                const blockBlobClient = new ContainerClient(container).getBlockBlobClient(blobName);
-                const response = await blockBlobClient.uploadFile(item.path);
-                if (response.errorCode) {
-                    assert.fail(`Failed to upload blob ${JSON.stringify(response)}`);
-                }
-
+                const blobUrl = await uploadToExportContainer(item.path);
                 const table = tableNames[("streaming_blob" + "_" + item.description) as Table];
                 try {
-                    await streamingIngestClient.ingestFromBlob(blockBlobClient.url, item.ingestionPropertiesCallback(table));
+                    await streamingIngestClient.ingestFromBlob(blobUrl, item.ingestionPropertiesCallback(table));
                 } catch (err) {
                     assert.fail(`Failed to ingest ${item.description} - ${util.format(err)}`);
                 }
@@ -411,10 +537,7 @@ const main = (): void => {
                 }),
             )("ingestFromStream_$item.description", async ({ item }) => {
                 await ensureSetup();
-                let stream: ReadStream | StreamDescriptor = fs.createReadStream(item.path);
-                if (item.path.endsWith("gz")) {
-                    stream = new StreamDescriptor(stream, null, CompressionType.GZIP);
-                }
+                const stream = openItemStream(item);
                 const table = tableNames[("managed_stream" + "_" + item.description) as Table];
                 try {
                     await managedStreamingIngestClient.ingestFromStream(stream, item.ingestionPropertiesCallback(table));
@@ -423,9 +546,146 @@ const main = (): void => {
                 }
                 await assertRowsCount(item, table as Table);
             });
+            it.concurrent.each(
+                streamingTestItems.map((i) => {
+                    return { item: i };
+                }),
+            )("ingestFromBlob_$item.description", async ({ item }) => {
+                await ensureSetup();
+                const blobUrl = await uploadToExportContainer(item.path);
+                const table = tableNames[("managed_blob" + "_" + item.description) as Table];
+                try {
+                    await managedStreamingIngestClient.ingestFromBlob(blobUrl, item.ingestionPropertiesCallback(table));
+                } catch (err) {
+                    assert.fail(`Failed to ingest ${item.description} - ${util.format(err)}`);
+                }
+                await assertRowsCount(item, table as Table);
+            });
+
+            it.concurrent("ingestFromBlob fails for a missing blob", async () => {
+                await ensureSetup();
+                const missingBlobUrl = (await getExportContainer()).getBlockBlobClient(`missing_${uuidv4()}.csv`).url;
+                await assert.rejects(managedStreamingIngestClient.ingestFromBlob(missingBlobUrl, csvProps(scenarioTableNames.managed_permanent_error)));
+            });
+
+            it.concurrent("rethrows a permanent streaming error without falling back to queued", async () => {
+                await ensureSetup();
+                const table = scenarioTableNames.managed_permanent_error;
+                const result = await managedStreamingIngestClient.ingestFromStream(fs.createReadStream(csvItem.path), csvProps(table));
+                assert.ok(!isQueuedResult(result), "A valid small stream should be ingested by streaming");
+
+                // A missing mapping reference is a permanent error, so the client must not retry or queue it.
+                const invalidProps = ingestionPropertiesWithMappingReference(table);
+                invalidProps.ingestionMappingReference = `missing_mapping_${uuidv4().replace(/-/g, "")}`;
+                await assert.rejects(
+                    managedStreamingIngestClient.ingestFromStream(fs.createReadStream(getTestResourcePath("dataset.json")), invalidProps),
+                    (err) => {
+                        assert.ok(isPermanentKustoError(err), `Expected a permanent Kusto error, got ${util.format(err)}`);
+                        return true;
+                    },
+                );
+                await assertTableRowCount(table, csvItem.rows, "valid stream before a permanent failure");
+            });
+
+            it.concurrent("fails without fallback when streaming is disabled on the table", async () => {
+                await ensureSetup();
+                await assert.rejects(
+                    managedStreamingIngestClient.ingestFromFile(csvItem.path, csvProps(scenarioTableNames.managed_streaming_disabled)),
+                    (err) => {
+                        assert.ok(isPermanentKustoError(err), `Expected a permanent Kusto error, got ${util.format(err)}`);
+                        return true;
+                    },
+                );
+            });
+
+            it.concurrent("streams small files and queues files above the streaming size limit", async () => {
+                await ensureSetup();
+                const directory = fs.mkdtempSync(join(os.tmpdir(), "kusto-node-e2e-"));
+                try {
+                    const small = writeRepeatedCsv(directory, "small.csv", 600);
+                    const large = writeRepeatedCsv(directory, "large.csv", 3000);
+                    const maxStreamSize = 4 * 1024 * 1024;
+                    assert.ok(small.size < maxStreamSize && large.size > maxStreamSize, `Unexpected file sizes ${small.size}, ${large.size}`);
+
+                    const [smallResult, largeResult] = await Promise.all([
+                        managedStreamingIngestClient.ingestFromFile(small.path, csvProps(scenarioTableNames.managed_size_small)),
+                        managedStreamingIngestClient.ingestFromFile(large.path, csvProps(scenarioTableNames.managed_size_large)),
+                    ]);
+                    assert.ok(!isQueuedResult(smallResult), "A file below the streaming size limit should be streamed");
+                    assert.ok(isQueuedResult(largeResult), "A file above the streaming size limit should be queued");
+
+                    await assertTableRowCount(scenarioTableNames.managed_size_small, small.rows, "small file");
+                    await assertTableRowCount(scenarioTableNames.managed_size_large, large.rows, "large file");
+                } finally {
+                    fs.rmSync(directory, { recursive: true, force: true });
+                }
+            });
+
+            it.concurrent("completes concurrent ingestFromStream calls and rejects new calls after close", async () => {
+                await ensureSetup();
+                const table = scenarioTableNames.managed_concurrent_stream;
+                const ingestions = 10;
+                const client = new ManagedStreamingIngestClient(engineKcsb, dmKcsb);
+                try {
+                    const results = await Promise.all(
+                        Array.from({ length: ingestions }, () => client.ingestFromStream(fs.createReadStream(csvItem.path), csvProps(table))),
+                    );
+                    assert.strictEqual(results.length, ingestions);
+                } finally {
+                    client.close();
+                }
+                await assert.rejects(client.ingestFromStream(Buffer.from("1,2,3"), csvProps(table)), /Client is closed/);
+                await assertTableRowCount(table, csvItem.rows * ingestions, "concurrent streams");
+            });
+
+            it.concurrent("ingests files in parallel", async () => {
+                await ensureSetup();
+                const table = scenarioTableNames.managed_parallel_file;
+                const ingestions = 10;
+                await Promise.all(Array.from({ length: ingestions }, () => managedStreamingIngestClient.ingestFromFile(csvItem.path, csvProps(table))));
+                await assertTableRowCount(table, csvItem.rows * ingestions, "parallel files");
+            });
         });
 
         describe("QueryClient", () => {
+            it.concurrent("simple query returns the expected row count", async () => {
+                await ensureSetup();
+                const version = await queryClient.execute(databaseName, ".show version");
+                assert.ok(version.primaryResults[0].toJSON().data.length > 0, ".show version returned no rows");
+
+                const result = await queryClient.executeQuery(databaseName, "datatable(a:int)[1, 2, 3] | where a > 1 | summarize Count = count()");
+                assert.strictEqual(result.primaryResults[0].toJSON<{ Count: number }>().data[0].Count, 2);
+            });
+
+            // Node has no typed nulls, so the null is sent as a typed CSL literal; a raw JSON null is rejected by the service.
+            it.concurrent.each([
+                {
+                    type: "datetime",
+                    query: "datatable(b:datetime)[datetime(2020-01-01), datetime(2020-01-01 00:30), datetime(2019-01-01), datetime(2021-01-01), datetime(2022-01-01)] | where abs(coalesce(nullableParameter, datetime(2020-01-01)) - b) > 1h | count",
+                    expected: 3,
+                },
+                { type: "timespan", query: "datatable(b:timespan)[30m, 2h, 3h] | where coalesce(nullableParameter, 1h) < b | count", expected: 2 },
+                { type: "bool", query: "datatable(b:bool)[true, false, true] | where b or coalesce(nullableParameter, false) | count", expected: 2 },
+                {
+                    type: "int",
+                    query: "datatable(a:int)[1, 2, int(null)] | where isnotnull(a) and isnull(nullableParameter) | summarize Count = dcount(a)",
+                    expected: 2,
+                },
+                { type: "long", query: "datatable(b:long)[-1, 1, 2] | where b > coalesce(nullableParameter, long(0)) | count", expected: 2 },
+                {
+                    type: "guid",
+                    query: "datatable(b:guid)[guid(11111111-1111-1111-1111-111111111111), guid(22222222-2222-2222-2222-222222222222), guid(33333333-3333-3333-3333-333333333333)] | where b != coalesce(nullableParameter, guid(11111111-1111-1111-1111-111111111111)) | count",
+                    expected: 2,
+                },
+                { type: "real", query: "datatable(b:real)[-1.5, 1.5, 2.5] | where b > coalesce(nullableParameter, 0.0) | count", expected: 2 },
+            ])("null $type query parameter", async ({ type, query, expected }) => {
+                await ensureSetup();
+                const properties = new ClientRequestProperties();
+                properties.setParameter("nullableParameter", `${type}(null)`);
+                const result = await queryClient.executeQuery(databaseName, `declare query_parameters(nullableParameter:${type}); ${query}`, properties);
+                assert.strictEqual(result.primaryResults[0].toJSON<{ Count: number }>().data[0].Count, expected);
+            });
+
             it.concurrent("General BadRequest", async () => {
                 await ensureSetup();
                 try {
@@ -467,11 +727,23 @@ const main = (): void => {
             expect(result.primaryResults.length).toBe(1);
             expect(result.primaryResults[0].columns.map((c) => c.name)).toEqual(["ChildEntities", "EntityType"]);
         });
+
+        it.concurrent("show database principals includes the test principal", async () => {
+            await ensureSetup();
+            const expectedPrincipal = await getExpectedPrincipal();
+            const result = await queryClient.execute(databaseName, `.show database ${databaseName} principals`);
+            const principals = result.primaryResults[0].toJSON<{ PrincipalFQN: string }>().data.map((p) => p.PrincipalFQN);
+            assert.ok(
+                principals.some((p) => p?.toLowerCase() === expectedPrincipal.toLowerCase()),
+                `Expected ${expectedPrincipal} in the database principals. If access is granted via a group, set E2E_EXPECTED_PRINCIPAL. Found: ${principals.join(", ")}`,
+            );
+        });
     });
 
-    const assertRowsCount = async (testItem: TestDataItem, table: string) => {
+    const assertRowsCount = async (testItem: TestDataItem, table: string) => assertTableRowCount(table, testItem.rows, testItem.description);
+
+    const assertTableRowCount = async (table: string, expected: number, description: string) => {
         let count = 0;
-        const expected = testItem.rows;
         // Timeout = 3 min
         for (let i = 0; i < 60; i++) {
             let results;
@@ -489,8 +761,8 @@ const main = (): void => {
             }
             await sleep(1000);
         }
-        assert.strictEqual(count, expected, `Failed to ingest ${testItem.description} - '${count}' rows ingested, expected '${expected}'`);
-        console.log(`${testItem.description} - '${count}' rows ingested, expected '${expected}'`);
+        assert.strictEqual(count, expected, `Failed to ingest ${description} - '${count}' rows ingested, expected '${expected}'`);
+        console.log(`${description} - '${count}' rows ingested, expected '${expected}'`);
     };
 };
 
