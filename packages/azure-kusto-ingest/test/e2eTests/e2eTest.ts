@@ -376,7 +376,11 @@ const main = (): void => {
         );
         const rows = result.primaryResults[0].toJSON<{ User: string; Principal: string }>().data;
         if (rows.length === 0) {
-            console.log(`No DataIngestPull command visible for ${table}; skipping principal validation`);
+            const visible = await queryClient.execute(
+                databaseName,
+                `.show commands | where StartedOn > ago(1h) and Text has '${table}' | project CommandType, User, Principal, State, Text = substring(Text, 0, 150)`,
+            );
+            assert.fail(`No DataIngestPull command visible for ${table}. Visible commands: ${JSON.stringify(visible.primaryResults[0].toJSON().data)}`);
         }
         for (const row of rows) {
             assert.ok(!row.User?.includes(dmServiceAppId), `Ingestion into ${table} ran as the DM identity (User=${row.User})`);
