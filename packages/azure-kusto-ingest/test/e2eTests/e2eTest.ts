@@ -205,11 +205,12 @@ const main = (): void => {
     const streamingDisabledTables = new Set([scenarioTableNames.managed_streaming_disabled]);
 
     const hookTimeoutMs = 240000;
-    // Each setup batch takes about 10 seconds (mostly the DM policy refresh), so keep the batch count low.
-    const setupConcurrency = 16;
-    const createManagementExecutor = () => {
+    // The DM policy refreshes are independent per table, so run them with high concurrency.
+    const dmRefreshConcurrency = 16;
+    const dmRefreshTimeoutMs = 60000;
+    const createManagementExecutor = (timeoutMs = hookTimeoutMs - 30000) => {
         // Leave time for pending requests and backoff to settle before the hook times out.
-        const abortSignal = AbortSignal.timeout(hookTimeoutMs - 30000);
+        const abortSignal = AbortSignal.timeout(timeoutMs);
         return (client: Client, database: string, command: string) =>
             retryManagementCommand(() => {
                 const properties = new ClientRequestProperties();
@@ -218,39 +219,75 @@ const main = (): void => {
             });
     };
 
+    // Engine metadata changes are serialized per database, so setup uses bulk commands where Kusto supports them
+    // and per-table commands only for the tables that need them.
     const initializeTables = async () => {
         const executeManagement = createManagementExecutor();
-        await runSetupTasks(
-            allTableNames,
-            async (table) => {
-                try {
-                    const streamingPolicy = streamingDisabledTables.has(table) ? "disable" : "enable";
-                    await executeManagement(queryClient, databaseName, `.create-merge table ${table} ${tableColumns}`);
-                    await executeManagement(queryClient, databaseName, `.alter table ${table} policy streamingingestion ${streamingPolicy}`);
-                    try {
-                        await executeManagement(
-                            queryClient,
-                            databaseName,
-                            `.alter table ${table} policy ingestionbatching @'{"MaximumBatchingTimeSpan":"00:00:10", "MaximumNumberOfItems": 500, "MaximumRawDataSizeMB": 1024}'`,
-                        );
-                        await executeManagement(
+        const timed = async <T>(phase: string, action: () => Promise<T>): Promise<T> => {
+            const start = Date.now();
+            try {
+                return await action();
+            } finally {
+                console.log(`E2E setup: ${phase} took ${Date.now() - start}ms`);
+            }
+        };
+        const withContext = async (phase: string, action: () => Promise<unknown>) => {
+            try {
+                await timed(phase, action);
+            } catch (err) {
+                throw Object.assign(new Error(`Failed to ${phase} in ${databaseName}: ${util.format(err)}`), { cause: err });
+            }
+        };
+
+        // Only tables written by streaming or managed streaming clients need a streaming policy.
+        const streamingTables = allTableNames.filter((t) => !t.startsWith("queued_") && !t.startsWith("status_table_"));
+        const mappingTables = allTableNames.filter((t) => t.includes("_mapping_ref_"));
+
+        await withContext(`create ${allTableNames.length} tables`, () =>
+            executeManagement(queryClient, databaseName, `.create-merge tables ${allTableNames.map((t) => `${t} ${tableColumns}`).join(", ")}`),
+        );
+
+        const tableCommands = [
+            ...streamingTables.map((t) => `.alter table ${t} policy streamingingestion ${streamingDisabledTables.has(t) ? "disable" : "enable"}`),
+            ...mappingTables.map((t) => `.create-or-alter table ${t} ingestion json mapping '${mappingName}' '${mapping}'`),
+        ];
+        await withContext(`set ${streamingTables.length} streaming policies and ${mappingTables.length} mappings`, () =>
+            runSetupTasks(tableCommands, async (command) => {
+                await executeManagement(queryClient, databaseName, command);
+            }),
+        );
+
+        try {
+            await timed("set ingestion batching policies", () =>
+                executeManagement(
+                    queryClient,
+                    databaseName,
+                    `.alter tables (${allTableNames.join(", ")}) policy ingestionbatching @'{"MaximumBatchingTimeSpan":"00:00:10", "MaximumNumberOfItems": 500, "MaximumRawDataSizeMB": 1024}'`,
+                ),
+            );
+            // Bounded separately so a slow DM cannot consume the rest of the setup budget.
+            const executeDmRefresh = createManagementExecutor(dmRefreshTimeoutMs);
+            await timed("refresh DM ingestion batching policies", () =>
+                runSetupTasks(
+                    allTableNames,
+                    async (table) => {
+                        await executeDmRefresh(
                             dmKustoClient,
                             KustoConnectionStringBuilder.DefaultDatabaseName,
                             `.refresh database '${databaseName}' table '${table}' cache ingestionbatchingpolicy`,
                         );
-                    } catch (err) {
-                        console.error("Failed refreshing policies from DM: " + util.format(err));
-                    }
+                    },
+                    dmRefreshConcurrency,
+                ),
+            );
+        } catch (err) {
+            // Ingestion uses flushImmediately, so the batching policy only shortens the fallback latency.
+            console.error("Failed refreshing policies from DM: " + util.format(err));
+        }
 
-                    console.log("Create table ingestion mapping");
-                    await executeManagement(queryClient, databaseName, `.create-or-alter table ${table} ingestion json mapping '${mappingName}' '${mapping}'`);
-                } catch (err) {
-                    throw Object.assign(new Error(`Failed to initialize table ${table} in ${databaseName}: ${util.format(err)}`), { cause: err });
-                }
-            },
-            setupConcurrency,
+        await withContext("clear the streaming ingestion schema cache", () =>
+            executeManagement(queryClient, databaseName, ".clear database cache streamingingestion schema"),
         );
-        await executeManagement(queryClient, databaseName, ".clear database cache streamingingestion schema");
     };
 
     // Concurrent test bodies can start before the root beforeAll hook.
