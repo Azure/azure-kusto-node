@@ -8,7 +8,6 @@ Column names match the E2E table schema, so the files can be ingested without a 
 """
 
 import csv
-import io
 import os
 import zipfile
 from datetime import datetime, timezone
@@ -144,10 +143,10 @@ def main():
     rows = read_rows()
     data = typed_columns(rows)
 
-    tsv = io.StringIO()
-    csv.writer(tsv, delimiter="\t", lineterminator="\n").writerows(rows)
+    # Kusto TSV does not unescape CSV-style quoting, so write raw tab-separated fields.
+    assert not any("\t" in v or "\n" in v for r in rows for v in r), "dataset.csv values must not contain tabs or newlines"
     with open(os.path.join(HERE, "dataset.tsv"), "w", newline="", encoding="utf-8") as f:
-        f.write(tsv.getvalue())
+        f.writelines("\t".join(r) + "\n" for r in rows)
 
     table = arrow_table(data)
     pq.write_table(table, os.path.join(HERE, "dataset.parquet"))

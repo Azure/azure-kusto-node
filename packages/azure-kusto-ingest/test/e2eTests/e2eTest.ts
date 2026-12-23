@@ -102,6 +102,8 @@ const main = (): void => {
             public rows: number,
             public ingestionPropertiesCallback: (t: string) => IngestionProperties,
             public testOnStreamingIngestion = true,
+            // Row counts alone miss mangled values, so text formats also check a parsed dynamic value.
+            public verifyDynamicColumn = false,
         ) {}
     }
 
@@ -156,14 +158,14 @@ const main = (): void => {
         });
 
     const testItems = [
-        new TestDataItem("csv", getTestResourcePath("dataset.csv"), 10, ingestionPropertiesWithoutMapping),
+        new TestDataItem("csv", getTestResourcePath("dataset.csv"), 10, ingestionPropertiesWithoutMapping, true, true),
         new TestDataItem("csv_ignore_first_record", getTestResourcePath("dataset.csv"), 9, ingestionPropertiesWithIgnoreFirstRecord, false),
         new TestDataItem("csv_gz", getTestResourcePath("dataset_gzip.csv.gz"), 10, ingestionPropertiesWithoutMapping),
         new TestDataItem("json_with_mapping_ref", getTestResourcePath("dataset.json"), 2, ingestionPropertiesWithMappingReference),
         new TestDataItem("json_gz_with_mapping_ref", getTestResourcePath("dataset_gzip.json.gz"), 2, ingestionPropertiesWithMappingReference),
         new TestDataItem("json_with_mapping", getTestResourcePath("dataset.json"), 2, ingestionPropertiesWithColumnMapping, false),
         new TestDataItem("json_gz_with_mapping", getTestResourcePath("dataset_gzip.json.gz"), 2, ingestionPropertiesWithColumnMapping, false),
-        new TestDataItem("tsv", getTestResourcePath("dataset.tsv"), 10, ingestionPropertiesWithFormat(DataFormat.TSV)),
+        new TestDataItem("tsv", getTestResourcePath("dataset.tsv"), 10, ingestionPropertiesWithFormat(DataFormat.TSV), true, true),
         new TestDataItem("parquet", getTestResourcePath("dataset.parquet"), 10, ingestionPropertiesWithFormat(DataFormat.PARQUET)),
         new TestDataItem("avro", getTestResourcePath("dataset.avro"), 10, ingestionPropertiesWithFormat(DataFormat.AVRO)),
         // ZIP archives are not streaming-capable (the .NET E2E suite also queues them only).
@@ -769,7 +771,14 @@ const main = (): void => {
         });
     });
 
-    const assertRowsCount = async (testItem: TestDataItem, table: string) => assertTableRowCount(table, testItem.rows, testItem.description);
+    const assertRowsCount = async (testItem: TestDataItem, table: string) => {
+        await assertTableRowCount(table, testItem.rows, testItem.description);
+        if (testItem.verifyDynamicColumn) {
+            const result = await queryClient.execute(databaseName, `${table} | where rownumber == 1 | project RowId = tolong(xdynamicWithNulls.rowId)`);
+            const rowIds = result.primaryResults[0].toJSON<{ RowId: number | null }>().data.map((r) => r.RowId);
+            assert.deepStrictEqual(rowIds, [1], `${testItem.description}: xdynamicWithNulls was not parsed as JSON in ${table}`);
+        }
+    };
 
     const assertTableRowCount = async (table: string, expected: number, description: string) => {
         let count = 0;
