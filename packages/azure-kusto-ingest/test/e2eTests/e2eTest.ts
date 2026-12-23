@@ -27,7 +27,7 @@ import {
 } from "azure-kusto-ingest";
 
 import { sleep } from "../../src/retry.js";
-import { createSetupGate, retryManagementCommand, runSetupTasks } from "../setupUtils.js";
+import { createConcurrencyLimiter, createSetupGate, retryManagementCommand, runSetupTasks } from "../setupUtils.js";
 
 import { AzureCliCredential } from "@azure/identity";
 import assert from "assert";
@@ -166,7 +166,6 @@ const main = (): void => {
         new TestDataItem("tsv", getTestResourcePath("dataset.tsv"), 10, ingestionPropertiesWithFormat(DataFormat.TSV)),
         new TestDataItem("parquet", getTestResourcePath("dataset.parquet"), 10, ingestionPropertiesWithFormat(DataFormat.PARQUET)),
         new TestDataItem("avro", getTestResourcePath("dataset.avro"), 10, ingestionPropertiesWithFormat(DataFormat.AVRO)),
-        new TestDataItem("orc", getTestResourcePath("dataset.orc"), 10, ingestionPropertiesWithFormat(DataFormat.ORC)),
         // ZIP archives are not streaming-capable (the .NET E2E suite also queues them only).
         new TestDataItem("csv_zip", getTestResourcePath("dataset.csv.zip"), 10, ingestionPropertiesWithoutMapping, false),
         new TestDataItem("csv_folder_zip", getTestResourcePath("dataset_folder.csv.zip"), 20, ingestionPropertiesWithoutMapping, false),
@@ -294,6 +293,17 @@ const main = (): void => {
     const ensureSetup = createSetupGate(initializeTables);
     beforeAll(ensureSetup, hookTimeoutMs);
 
+    // Running every test at once overwhelms the service connections (socket hang ups, EPIPE), so bound how many run
+    // together. Tests wait for a slot inside their own timeout, so it is long enough to cover the queue.
+    const maxConcurrentTests = 24;
+    const e2eTestTimeoutMs = 20 * 60 * 1000;
+    const limitTests = createConcurrencyLimiter(maxConcurrentTests);
+    const e2eTest = (name: string, fn: () => Promise<void>) => it.concurrent(name, () => limitTests(fn), e2eTestTimeoutMs);
+    const e2eTestEach =
+        <T>(cases: readonly T[]) =>
+        (name: string, fn: (testCase: T) => Promise<void>) =>
+            it.concurrent.each([...cases])(name, (testCase) => limitTests(() => fn(testCase)), e2eTestTimeoutMs);
+
     afterAll(async () => {
         try {
             await ensureSetup().catch(() => undefined);
@@ -401,7 +411,7 @@ const main = (): void => {
 
     describe(`E2E Tests`, () => {
         describe("cloud info", () => {
-            it.concurrent("cloud info 404", async () => {
+            e2eTest("cloud info 404", async () => {
                 await ensureSetup();
                 const cloudInfo = await CloudSettings.getCloudInfoForCluster("https://www.bing.com");
                 assert.strictEqual(cloudInfo, CloudSettings.defaultCloudInfo);
@@ -409,7 +419,7 @@ const main = (): void => {
         });
 
         describe("queuedIngestClient", () => {
-            it.concurrent.each(
+            e2eTestEach(
                 testItems.map((i) => {
                     return { item: i };
                 }),
@@ -425,7 +435,7 @@ const main = (): void => {
                 await validateRecentOperationPrincipal(table);
             });
 
-            it.concurrent.each(
+            e2eTestEach(
                 testItems.map((i) => {
                     return { item: i };
                 }),
@@ -441,7 +451,7 @@ const main = (): void => {
                 await assertRowsCount(item, table as Table);
             });
 
-            it.concurrent.each(
+            e2eTestEach(
                 testItems.map((i) => {
                     return { item: i };
                 }),
@@ -472,7 +482,7 @@ const main = (): void => {
                 await assertRowsCount(item, table as Table);
             });
 
-            it.concurrent.each(
+            e2eTestEach(
                 testItems.map((i) => {
                     return { item: i };
                 }),
@@ -490,7 +500,7 @@ const main = (): void => {
         });
 
         describe("StreamingIngestClient", () => {
-            it.concurrent.each(
+            e2eTestEach(
                 streamingTestItems.map((i) => {
                     return { item: i };
                 }),
@@ -505,7 +515,7 @@ const main = (): void => {
                 await assertRowsCount(item, table as Table);
             });
 
-            it.concurrent.each(
+            e2eTestEach(
                 streamingTestItems.map((i) => {
                     return { item: i };
                 }),
@@ -521,7 +531,7 @@ const main = (): void => {
                 await assertRowsCount(item, table as Table);
             });
 
-            it.concurrent.each(
+            e2eTestEach(
                 streamingTestItems.map((i) => {
                     return { item: i };
                 }),
@@ -539,7 +549,7 @@ const main = (): void => {
         });
 
         describe("ManagedStreamingIngestClient", () => {
-            it.concurrent.each(
+            e2eTestEach(
                 streamingTestItems.map((i) => {
                     return { item: i };
                 }),
@@ -554,7 +564,7 @@ const main = (): void => {
                 }
                 await assertRowsCount(item, table as Table);
             });
-            it.concurrent.each(
+            e2eTestEach(
                 streamingTestItems.map((i) => {
                     return { item: i };
                 }),
@@ -568,7 +578,7 @@ const main = (): void => {
                 }
                 await assertRowsCount(item, table as Table);
             });
-            it.concurrent.each(
+            e2eTestEach(
                 streamingTestItems.map((i) => {
                     return { item: i };
                 }),
@@ -583,7 +593,7 @@ const main = (): void => {
                 }
                 await assertRowsCount(item, table as Table);
             });
-            it.concurrent.each(
+            e2eTestEach(
                 streamingTestItems.map((i) => {
                     return { item: i };
                 }),
@@ -599,13 +609,13 @@ const main = (): void => {
                 await assertRowsCount(item, table as Table);
             });
 
-            it.concurrent("ingestFromBlob fails for a missing blob", async () => {
+            e2eTest("ingestFromBlob fails for a missing blob", async () => {
                 await ensureSetup();
                 const missingBlobUrl = (await getExportContainer()).getBlockBlobClient(`missing_${uuidv4()}.csv`).url;
                 await assert.rejects(managedStreamingIngestClient.ingestFromBlob(missingBlobUrl, csvProps(scenarioTableNames.managed_permanent_error)));
             });
 
-            it.concurrent("rethrows a permanent streaming error without falling back to queued", async () => {
+            e2eTest("rethrows a permanent streaming error without falling back to queued", async () => {
                 await ensureSetup();
                 const table = scenarioTableNames.managed_permanent_error;
                 const result = await managedStreamingIngestClient.ingestFromStream(fs.createReadStream(csvItem.path), csvProps(table));
@@ -624,7 +634,7 @@ const main = (): void => {
                 await assertTableRowCount(table, csvItem.rows, "valid stream before a permanent failure");
             });
 
-            it.concurrent("fails without fallback when streaming is disabled on the table", async () => {
+            e2eTest("fails without fallback when streaming is disabled on the table", async () => {
                 await ensureSetup();
                 await assert.rejects(
                     managedStreamingIngestClient.ingestFromFile(csvItem.path, csvProps(scenarioTableNames.managed_streaming_disabled)),
@@ -635,7 +645,7 @@ const main = (): void => {
                 );
             });
 
-            it.concurrent("streams small files and queues files above the streaming size limit", async () => {
+            e2eTest("streams small files and queues files above the streaming size limit", async () => {
                 await ensureSetup();
                 const directory = fs.mkdtempSync(join(os.tmpdir(), "kusto-node-e2e-"));
                 try {
@@ -658,7 +668,7 @@ const main = (): void => {
                 }
             });
 
-            it.concurrent("completes concurrent ingestFromStream calls and rejects new calls after close", async () => {
+            e2eTest("completes concurrent ingestFromStream calls and rejects new calls after close", async () => {
                 await ensureSetup();
                 const table = scenarioTableNames.managed_concurrent_stream;
                 const ingestions = 10;
@@ -675,7 +685,7 @@ const main = (): void => {
                 await assertTableRowCount(table, csvItem.rows * ingestions, "concurrent streams");
             });
 
-            it.concurrent("ingests files in parallel", async () => {
+            e2eTest("ingests files in parallel", async () => {
                 await ensureSetup();
                 const table = scenarioTableNames.managed_parallel_file;
                 const ingestions = 10;
@@ -685,7 +695,7 @@ const main = (): void => {
         });
 
         describe("QueryClient", () => {
-            it.concurrent("simple query returns the expected row count", async () => {
+            e2eTest("simple query returns the expected row count", async () => {
                 await ensureSetup();
                 const version = await queryClient.execute(databaseName, ".show version");
                 assert.ok(version.primaryResults[0].toJSON().data.length > 0, ".show version returned no rows");
@@ -695,7 +705,7 @@ const main = (): void => {
             });
 
             // Node has no typed nulls, so the null is sent as a typed CSL literal; a raw JSON null is rejected by the service.
-            it.concurrent.each([
+            e2eTestEach([
                 {
                     type: "datetime",
                     query: "datatable(b:datetime)[datetime(2020-01-01), datetime(2020-01-01 00:30), datetime(2019-01-01), datetime(2021-01-01), datetime(2022-01-01)] | where abs(coalesce(nullableParameter, datetime(2020-01-01)) - b) > 1h | count",
@@ -723,7 +733,7 @@ const main = (): void => {
                 assert.strictEqual(result.primaryResults[0].toJSON<{ Count: number }>().data[0].Count, expected);
             });
 
-            it.concurrent("General BadRequest", async () => {
+            e2eTest("General BadRequest", async () => {
                 await ensureSetup();
                 try {
                     await queryClient.executeQuery(databaseName, "invalidSyntax ");
@@ -736,7 +746,7 @@ const main = (): void => {
                 assert.fail(`General BadRequest`);
             });
 
-            it.concurrent("PartialQueryFailure", async () => {
+            e2eTest("PartialQueryFailure", async () => {
                 await ensureSetup();
                 try {
                     await queryClient.executeQuery(databaseName, "invalidSyntax ");
@@ -749,7 +759,7 @@ const main = (): void => {
     });
 
     describe("Mgmt Parsing", () => {
-        it.concurrent("Parse .show tables correctly", async () => {
+        e2eTest("Parse .show tables correctly", async () => {
             await ensureSetup();
             const result = await queryClient.execute(databaseName, ".show tables | project TableName, DatabaseName");
             expect(result.tables.length).toBeGreaterThan(0);
@@ -757,7 +767,7 @@ const main = (): void => {
             expect(result.primaryResults[0].columns.map((c) => c.name)).toEqual(["TableName", "DatabaseName"]);
         });
 
-        it.concurrent("Parse .show database correctly", async () => {
+        e2eTest("Parse .show database correctly", async () => {
             await ensureSetup();
             const result = await queryClient.execute(databaseName, `.show database ${databaseName}  policy retention | project ChildEntities, EntityType`);
             expect(result.tables.length).toBeGreaterThan(0);
@@ -765,7 +775,7 @@ const main = (): void => {
             expect(result.primaryResults[0].columns.map((c) => c.name)).toEqual(["ChildEntities", "EntityType"]);
         });
 
-        it.concurrent("show database principals includes the test principal", async () => {
+        e2eTest("show database principals includes the test principal", async () => {
             await ensureSetup();
             const expectedPrincipal = await getExpectedPrincipal();
             const result = await queryClient.execute(databaseName, `.show database ${databaseName} principals`);

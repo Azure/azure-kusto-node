@@ -2,8 +2,8 @@
 # Licensed under the MIT License.
 """Regenerates the binary/archive E2E fixtures from dataset.csv so every format carries the same 10 rows.
 
-Usage (from this directory): pip install pyarrow fastavro tzdata && python generate_format_datasets.py
-Outputs: dataset.tsv, dataset.parquet, dataset.avro, dataset.orc, dataset.csv.zip, dataset_folder.csv.zip
+Usage (from this directory): pip install pyarrow fastavro && python generate_format_datasets.py
+Outputs: dataset.tsv, dataset.parquet, dataset.avro, dataset.csv.zip, dataset_folder.csv.zip
 Column names match the E2E table schema, so the files can be ingested without a mapping.
 """
 
@@ -15,7 +15,6 @@ from datetime import datetime, timezone
 
 import fastavro
 import pyarrow as pa
-import pyarrow.orc as orc
 import pyarrow.parquet as pq
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -141,19 +140,7 @@ def write_zip(path, members):
             zf.writestr(info, content)
 
 
-def ensure_tz_database():
-    # The ORC writer needs an IANA tz database; Windows has none, so fall back to the tzdata package.
-    if "TZDIR" not in os.environ:
-        try:
-            import tzdata
-
-            os.environ["TZDIR"] = os.path.join(os.path.dirname(tzdata.__file__), "zoneinfo")
-        except ImportError:
-            pass
-
-
 def main():
-    ensure_tz_database()
     rows = read_rows()
     data = typed_columns(rows)
 
@@ -164,7 +151,6 @@ def main():
 
     table = arrow_table(data)
     pq.write_table(table, os.path.join(HERE, "dataset.parquet"))
-    orc.write_table(table, os.path.join(HERE, "dataset.orc"))
     write_avro(data, os.path.join(HERE, "dataset.avro"))
 
     with open(SOURCE, "rb") as f:

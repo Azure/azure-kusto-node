@@ -5,7 +5,7 @@ import assert from "assert";
 import { AxiosError, AxiosHeaders } from "axios";
 import { KustoDataErrors } from "azure-kusto-data";
 import sinon from "sinon";
-import { createSetupGate, retryManagementCommand, runSetupTasks } from "./setupUtils.js";
+import { createConcurrencyLimiter, createSetupGate, retryManagementCommand, runSetupTasks } from "./setupUtils.js";
 
 const deferred = () => {
     let resolve!: () => void;
@@ -23,6 +23,37 @@ const httpError = (status: number) =>
         headers: {},
         config: { headers: new AxiosHeaders() },
     });
+
+describe("createConcurrencyLimiter", () => {
+    it("runs at most the limit at once, starts waiters in order, and releases slots on failure", async () => {
+        const limit = createConcurrencyLimiter(2);
+        const gates = [deferred(), deferred(), deferred(), deferred()];
+        const started: number[] = [];
+        const runs = gates.map((gate, i) =>
+            limit(async () => {
+                started.push(i);
+                await gate.promise;
+                if (i === 0) {
+                    throw new Error("operation failed");
+                }
+                return i;
+            }),
+        );
+        const flush = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+        await flush();
+        assert.deepStrictEqual(started, [0, 1]);
+        gates[0].resolve();
+        await assert.rejects(runs[0], /operation failed/);
+        await flush();
+        assert.deepStrictEqual(started, [0, 1, 2]);
+        gates[1].resolve();
+        gates[2].resolve();
+        gates[3].resolve();
+        assert.deepStrictEqual(await Promise.all(runs.slice(1)), [1, 2, 3]);
+        assert.deepStrictEqual(started, [0, 1, 2, 3]);
+    });
+});
 
 describe("createSetupGate", () => {
     it("makes early concurrent test bodies and the hook wait for the same initialization", async () => {
