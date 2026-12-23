@@ -4,7 +4,8 @@
 import assert from "assert";
 import { Readable } from "stream";
 import { DataFormat, IngestionDescriptors, IngestionProperties } from "azure-kusto-ingest";
-import { generateBlobName } from "../src/descriptors.js";
+import { CompressionType, generateBlobName } from "../src/descriptors.js";
+import { FileDescriptor as BrowserFileDescriptor } from "../src/fileDescriptor.browser.js";
 
 describe("FileDescriptor", () => {
     describe("#constructor()", () => {
@@ -43,6 +44,22 @@ describe("FileDescriptor", () => {
             const blobName = generateBlobName(desc, props);
 
             assert.ok(blobName.endsWith(`__${desc.name}`), `unexpected blob name ${blobName}`);
+        });
+        it.concurrent.each([
+            { file: "./data/events.json.gz", name: "payload", expected: "__payload.gz" },
+            { file: "./data/events.csv.zip", name: "payload", expected: "__payload.zip" },
+            { file: "./data/events.json.gz", name: "payload.gz", expected: "__payload.gz" },
+        ])("keeps the archive extension when the name is overridden ($name)", ({ file, name, expected }) => {
+            const desc = new IngestionDescriptors.FileDescriptor(file, null, null, CompressionType.None, undefined, name);
+            const blobName = generateBlobName(desc, new IngestionProperties({ database: "db", table: "table", format: DataFormat.JSON }));
+
+            assert.ok(blobName.endsWith(expected), `unexpected blob name ${blobName}`);
+        });
+        it.concurrent("keeps the archive extension when a browser file name is overridden", () => {
+            const desc = new BrowserFileDescriptor(new Blob(["data"]), null, null, CompressionType.None, ".gz", "payload");
+            const blobName = generateBlobName(desc, new IngestionProperties({ database: "db", table: "table", format: DataFormat.JSON }));
+
+            assert.ok(blobName.endsWith("__payload.gz"), `unexpected blob name ${blobName}`);
         });
         it.concurrent("generate blob name for stream descriptor", () => {
             const desc = new IngestionDescriptors.StreamDescriptor(new Readable());

@@ -91,7 +91,12 @@ export class FileDescriptor extends AbstractDescriptor implements FileDescriptor
         if (this.compressionType) {
             return `.${this.compressionType}`;
         }
-        // Only add ".gz" when prepare() gzips the file; Kusto picks the decompression from the blob extension.
-        return this.zipped || this.shouldNotCompress || !shouldCompressFileByFormat(ingestionProperties) ? "" : ".gz";
+        // Kusto picks the decompression from the blob extension, so keep the archive extension when a custom name drops it.
+        // Without a name, the blob name is built from the extension itself.
+        if (this.zipped) {
+            return !this.name || this.name.toLowerCase().endsWith(this.extension!) ? "" : this.extension!;
+        }
+        // Only add ".gz" when prepare() gzips the file.
+        return this.shouldNotCompress || !shouldCompressFileByFormat(ingestionProperties) ? "" : ".gz";
     }
 }
