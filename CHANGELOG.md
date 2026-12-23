@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `ManagedStreamingIngestClient` now treats permanent service errors (`KustoApiError` with `@permanent`) as permanent: it rethrows them instead of retrying and silently falling back to queued ingestion.
+- Queued file ingestion no longer appends `.gz` to the blob name of files the client does not gzip (already-compressed `.gz`/`.zip` files and Parquet/Avro/ORC/binary formats), so the service decompresses them correctly.
+- Expand authenticated E2E coverage to match the .NET SDK: TSV/Parquet/Avro/ORC/ZIP formats, remote blob sources, managed streaming fallback/permanent-error/concurrency behavior, typed null query parameters, database principals, and queued ingestion principals.
+
 ## [8.0.1] - 2026-11-26
 
 ### Changed
