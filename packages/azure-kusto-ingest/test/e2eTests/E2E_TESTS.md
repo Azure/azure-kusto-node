@@ -28,7 +28,7 @@
 1. One `.create-merge tables` creates every table. The schema is 19 columns: `rownumber:int … xdynamicWithNulls:dynamic` (`tableColumns`). Each table name gets a per-run unique suffix `_node_e2e_<ms>_<rand>`.
 2. Streaming policy: `enable` on every table except those whose name starts with `queued_` or `status_table_`. The exception is `managed_streaming_disabled`, which gets `disable`.
 3. JSON mapping `mappingRef` (from `e2eData/dataset_mapping.json`) on every table whose name contains `_mapping_ref_`.
-4. One `.alter tables (...) policy ingestionbatching` sets a 10 s, 500 item, 1024 MB policy. Then a DM `.refresh ... cache ingestionbatchingpolicy` runs per table (16 parallel, own 60 s budget). This step is best-effort and only logs on failure.
+4. One `.alter tables (...) policy ingestionbatching` sets a 10 s, 500 item, 1024 MB policy. Then a DM `.refresh ... cache ingestionbatchingpolicy` runs per table (16 parallel). Its budget is the smaller of 60 s and the time left before the 210 s engine deadline minus a 20 s reserve for step 5; the refresh is skipped if that's ≤ 0. This step is best-effort and only logs on failure.
 5. `.clear database cache streamingingestion schema`.
 6. `afterAll` drops every table.
 

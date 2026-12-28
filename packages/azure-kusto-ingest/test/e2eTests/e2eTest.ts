@@ -209,6 +209,8 @@ const main = (): void => {
     // The DM policy refreshes are independent per table, so run them with high concurrency.
     const dmRefreshConcurrency = 16;
     const dmRefreshTimeoutMs = 60000;
+    // Time kept free for `.clear database cache streamingingestion schema`, which must run after the DM refresh.
+    const finalClearReserveMs = 20000;
     const createManagementExecutor = (timeoutMs = hookTimeoutMs - 30000) => {
         // Leave time for pending requests and backoff to settle before the hook times out.
         const abortSignal = AbortSignal.timeout(timeoutMs);
@@ -223,7 +225,9 @@ const main = (): void => {
     // Engine metadata changes are serialized per database, so setup uses bulk commands where Kusto supports them
     // and per-table commands only for the tables that need them.
     const initializeTables = async () => {
-        const executeManagement = createManagementExecutor();
+        const engineSetupTimeoutMs = hookTimeoutMs - 30000;
+        const setupDeadline = Date.now() + engineSetupTimeoutMs;
+        const executeManagement = createManagementExecutor(engineSetupTimeoutMs);
         const timed = async <T>(phase: string, action: () => Promise<T>): Promise<T> => {
             const start = Date.now();
             try {
@@ -266,8 +270,13 @@ const main = (): void => {
                     `.alter tables (${allTableNames.join(", ")}) policy ingestionbatching @'{"MaximumBatchingTimeSpan":"00:00:10", "MaximumNumberOfItems": 500, "MaximumRawDataSizeMB": 1024}'`,
                 ),
             );
-            // Bounded separately so a slow DM cannot consume the rest of the setup budget.
-            const executeDmRefresh = createManagementExecutor(dmRefreshTimeoutMs);
+            // Bounded separately so a slow DM cannot consume the rest of the setup budget. The budget also ends before the
+            // engine deadline, leaving time for the required schema-cache clear below; if no time is left, the refresh is skipped.
+            const dmRefreshBudgetMs = Math.min(dmRefreshTimeoutMs, setupDeadline - Date.now() - finalClearReserveMs);
+            if (dmRefreshBudgetMs <= 0) {
+                throw new Error("Skipped: no setup time left before the engine deadline");
+            }
+            const executeDmRefresh = createManagementExecutor(dmRefreshBudgetMs);
             await timed("refresh DM ingestion batching policies", () =>
                 runSetupTasks(
                     allTableNames,
