@@ -537,7 +537,7 @@ const main = (): void => {
                 streamingTestItems.map((i) => {
                     return { item: i };
                 }),
-            )("ingestFromFile_$item.description", async ({ item }) => {
+            )("ingestFromFile_transientStreamingFailureFallsBackToQueued_$item.description", async ({ item }) => {
                 await ensureSetup();
                 // Expect mocked client to retry stream after transient failure and succeed from queue with same stream
                 const table = tableNames[("managed_mocked_file" + "_" + item.description) as Table];

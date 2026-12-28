@@ -36,6 +36,14 @@ Tests gated behind credentials use `loginTest` / `manualLoginTest` helpers from 
 
 E2E tests use `ENGINE_CONNECTION_STRING`, `DM_CONNECTION_STRING`, and `TEST_DATABASE`, with `AzureCliCredential` and an existing Azure CLI login by default. Local application-key authentication is optional when `APP_ID`, `APP_KEY`, and `TENANT_ID` are all set; do not provide `APP_KEY` in CI.
 
+### E2E coverage for changes (required)
+
+- RULE: every feature or bug fix that changes behavior observable against a Kusto cluster MUST add or extend an E2E test in the same PR. This covers client methods, data formats, compression, ingestion properties, client request properties, retry/fallback/error classification, and blob naming or upload. Pure parsing or validation changes need unit tests only.
+- WHERE: `packages/azure-kusto-ingest/test/e2eTests/e2eTest.ts`. This is the only E2E file, and it also covers `azure-kusto-data` features. Never add E2E tests under `packages/azure-kusto-data/test`.
+- HOW: follow the `add-e2e-test` skill (`.github/skills/add-e2e-test/SKILL.md`). It covers placement patterns, setup and concurrency rules, known cluster constraints, ADO validation, and failure triage.
+- CATALOG: add or update the test's entry and append a change-log row in `packages/azure-kusto-ingest/test/e2eTests/E2E_TESTS.md`. `testCatalogSyncTest.ts` (run by `testNoE2E`) fails when catalog keys and test names diverge. Read the catalog before changing existing E2E tests.
+- VALIDATE: E2E can't run locally against the CI cluster (403). Run ADO pipeline def 487955 on an upstream branch and require all tests to pass with the expected higher total.
+
 ### Continuous integration
 
 Credential-free build, formatting/lint checks, and unit tests run in `.github/workflows/build.yml` on `master` pushes and every PR, including forks. Test the exact Node 22.12.0 minimum and latest Node 22/24/26 using npm 11.21.2, including both sample builds and `testQuickStart`. The Node 22 build job uses `npm run testNoE2E -- --ci --maxWorkers=2 --coverage` with `AUTO_TEST=true` and an empty `LOGIN_TEST`, then uploads unit coverage using the existing Codecov GitHub Action invocation. Do not add Azure login or Azure/Kusto secrets to this workflow.
