@@ -3,8 +3,9 @@
 
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -22,7 +23,10 @@ const { glob, globAsync } = require("nx/src/generators/utils/glob");
 const PackageJson = require(require.resolve("@npmcli/package-json"));
 /** @type {(options: { cwd: string, pkg: { workspaces: string[] } }) => Promise<Map<string, string>>} */
 const mapWorkspaces = require(require.resolve("@npmcli/map-workspaces"));
-const { entries: tarEntries } = require("tar");
+const { create: createTar, entries: tarEntries } = require("tar");
+/** @type {{ tarball: (spec: string, options: object) => Promise<Buffer & { integrity: string }>, extract: (spec: string, destination: string, options: object) => Promise<{ integrity?: string }> }} */
+const pacote = require("pacote");
+const Arborist = require("@npmcli/arborist");
 const execute = promisify(execFile);
 
 test("Nx matches project and file globs with the overridden minimatch", () => {
@@ -249,6 +253,88 @@ test("Lerna versions and publishes linked workspaces using the overridden depend
             assert(files.has("package/bin/fixture.js"));
         }
     }
+});
+
+test("pacote packs directories and extracts tarballs with the patched tar consumer", { timeout: 60_000 }, async (t) => {
+    const fixture = await mkdtemp(path.join(tmpdir(), "kusto-pacote-tar-"));
+    t.after(() => rm(fixture, { recursive: true, force: true }));
+    const source = path.join(fixture, "source");
+    await mkdir(path.join(source, "bin"), { recursive: true });
+    await writeJson(path.join(source, "package.json"), { name: "kusto-pacote-fixture", version: "1.0.0", bin: { fixture: "bin/fixture.js" } });
+    await writeFile(path.join(source, "index.js"), "module.exports = 1;\n");
+    await writeFile(path.join(source, "bin", "fixture.js"), "#!/usr/bin/env node\n");
+    const options = { Arborist, cache: path.join(fixture, "cache") };
+
+    const tarball = await pacote.tarball(`file:${source}`, options);
+    const packed = await readTar(tarball);
+    assert.deepEqual([...packed.keys()].sort(), ["package/bin/fixture.js", "package/index.js", "package/package.json"]);
+    assert.equal(packed.get("package/index.js"), "module.exports = 1;\n");
+    assert.equal(JSON.parse(packed.get("package/package.json") ?? "{}").name, "kusto-pacote-fixture");
+
+    const archive = path.join(fixture, "fixture.tgz");
+    await writeFile(archive, tarball);
+    const destination = path.join(fixture, "extracted");
+    const extracted = await pacote.extract(`file:${archive}`, destination, options);
+    assert.equal(extracted.integrity, tarball.integrity);
+    assert.equal(await readFile(path.join(destination, "index.js"), "utf8"), "module.exports = 1;\n");
+    assert.equal(await readFile(path.join(destination, "bin", "fixture.js"), "utf8"), "#!/usr/bin/env node\n");
+
+    const invalid = path.join(fixture, "invalid.tgz");
+    await writeFile(invalid, "not a tarball");
+    await assert.rejects(pacote.extract(`file:${invalid}`, path.join(fixture, "invalid"), options), { code: "TAR_BAD_ARCHIVE" });
+});
+
+test("node-gyp downloads and extracts Node headers with the patched tar consumer", { timeout: 60_000 }, async (t) => {
+    const fixture = await mkdtemp(path.join(tmpdir(), "kusto-node-gyp-tar-"));
+    t.after(() => rm(fixture, { recursive: true, force: true }));
+    const version = "22.0.0";
+    const headersRoot = path.join(fixture, "headers", `node-v${version}`);
+    await mkdir(path.join(headersRoot, "include", "node"), { recursive: true });
+    await writeFile(path.join(headersRoot, "include", "node", "node.h"), "// fixture header\n");
+    await writeFile(path.join(headersRoot, "common.gypi"), "{}\n");
+    await writeFile(path.join(headersRoot, "README.md"), "Filtered out by node-gyp.\n");
+    const headersName = `node-v${version}-headers.tar.gz`;
+    const headers = Buffer.from(
+        await new Response(createTar({ cwd: path.join(fixture, "headers"), gzip: true, portable: true }, [`node-v${version}`])).arrayBuffer(),
+    );
+    const nodeLib = Buffer.from("fixture node.lib\n");
+    const sha256 = (/** @type {Buffer} */ data) => createHash("sha256").update(data).digest("hex");
+    const shasums = [`${sha256(headers)}  ${headersName}`, ...["x86", "x64", "arm64"].map((arch) => `${sha256(nodeLib)}  win-${arch}/node.lib`)].join("\n");
+    /** @type {string[]} */
+    const requests = [];
+    const server = createServer((request, response) => {
+        const requestPath = request.url ?? "";
+        requests.push(requestPath);
+        if (requestPath === `/v${version}/${headersName}`) {
+            response.writeHead(200).end(headers);
+        } else if (requestPath === `/v${version}/SHASUMS256.txt`) {
+            response.writeHead(200).end(`${shasums}\n`);
+        } else if (/^\/v[\d.]+\/win-(x86|x64|arm64)\/node\.lib$/.test(requestPath)) {
+            response.writeHead(200).end(nodeLib);
+        } else {
+            response.writeHead(404).end();
+        }
+    });
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    t.after(async () => {
+        server.closeAllConnections();
+        await promisify(server.close.bind(server))();
+    });
+    const address = server.address();
+    assert(address && typeof address !== "string");
+
+    const devDir = path.join(fixture, "devdir");
+    await execute(
+        process.execPath,
+        [require.resolve("node-gyp/bin/node-gyp.js"), "install", `--target=${version}`, `--dist-url=http://127.0.0.1:${address.port}`, `--devdir=${devDir}`],
+        { cwd: fixture, env: { ...fixtureEnvironment(fixture), NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" }, timeout: 45_000 },
+    );
+    assert(requests.includes(`/v${version}/${headersName}`));
+    const installed = path.join(devDir, version);
+    assert.equal(await readFile(path.join(installed, "include", "node", "node.h"), "utf8"), "// fixture header\n");
+    assert.equal(await readFile(path.join(installed, "common.gypi"), "utf8"), "{}\n");
+    await assert.rejects(access(path.join(installed, "README.md")), { code: "ENOENT" });
 });
 
 /** @param {string} directory */

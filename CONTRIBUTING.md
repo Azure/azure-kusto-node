@@ -33,16 +33,19 @@ The published SDK runtime dependency declarations are unchanged, and the private
 
 ### Security overrides
 
-Most dependency overrides preserve the consumer's major version. Two development-tool exceptions intentionally exceed declared ranges:
+Most dependency overrides preserve the consumer's major version. Three development-tool exceptions intentionally exceed declared ranges:
 
 | Requested major | Selected release | Consumers                                                         |
 | --------------- | ---------------- | ----------------------------------------------------------------- |
 | Glob 11/13      | 14.0.6           | `@npmcli/package-json`, `@npmcli/map-workspaces`, `cacache`       |
-| minimatch 10    | 11.0.8           | Arborist, workspace mapping, TUF models, `ignore-walk`, Nx/devkit |
+| minimatch 10    | 11.0.10          | Arborist, workspace mapping, TUF models, `ignore-walk`, Nx/devkit |
+| tar 7           | 8.0.2            | Lerna, `pacote`, `node-gyp`                                       |
 
 Glob 11.1.0/13.0.7 and minimatch 10.2.6 are still affected by
 [Glob cancellation bypass](https://github.com/advisories/GHSA-3g3m-2fjr-6pw4) and
 [minimatch globparts amplification](https://github.com/advisories/GHSA-g3hv-75wg-m249), respectively.
+Every tar 7 release is affected by tar advisories fixed only in 8.0.0 or later (for example
+[GHSA-7c32-79xj-j3jp](https://github.com/advisories/GHSA-7c32-79xj-j3jp)), and no Lerna, `pacote`, or `node-gyp` release within the supported Node range requires tar 8.
 Keeping those maintenance releases reintroduces transitive audit findings, so these are security-driven cross-major upgrades, not guarantees of semver compatibility.
 The selectors name only the affected requested majors; future consumer majors are not automatically overridden.
 
@@ -52,15 +55,23 @@ backports the three matching-path changes from [upstream Nx PR #37730](https://g
 project selection, tree-aware globs, and release-branch matching now use `Minimatch` instances and their `match` method.
 This allows Nx and `@nx/devkit` to use the patched minimatch 11 release without changing the Lerna/Nx versions or the minimum Node version.
 
-The private root's development-only `patch-package` tool applies the patch during `postinstall`, before the existing `prepublish` builds.
+tar 8 returns a web `ReadableStream` from `create()` without a file, and its `extract()` reads the archive from the `input` option and returns a promise instead of a writable stream.
+Lerna's own `tar.create`/`tar.list` calls are compatible, but `pacote` and `node-gyp` still use the tar 7 stream API. The versioned patches adapt only those call sites:
+
+- `patches/pacote+21.5.3.patch`: directory packing wraps the created archive with `Readable.fromWeb`, and tarball extraction passes the fetched stream as `input`.
+- `patches/node-gyp+12.2.0.patch`: the downloaded-headers path checksums the response and passes the checksum stream as `input`, destroying it if extraction fails.
+
+The private root's development-only `patch-package` tool applies these patches during `postinstall`, before the existing `prepublish` builds.
 `--error-on-fail` makes installation fail if the patch cannot be applied; do not suppress a patch failure.
 After a development install using `--ignore-scripts`, run `npm run postinstall` before using the build/release tools.
 Production-only installs still use `npm ci --omit=dev --ignore-scripts` and do not install Nx or the patch tool.
 Remove the patch and patch tool when a compatible stable Nx release containing the upstream fix is available within Lerna's supported range.
+Likewise, remove the `pacote` and `node-gyp` patches once releases supporting tar 8 are available within the supported Node range.
 
 Run `npm run testDependencyOverrides` when changing these exceptions, in addition to the normal build/test checks.
 It exercises npm's workspace and package-metadata discovery, Nx's include/exclude, brace, extglob, and dot-path matching,
-tree-aware creation/deletion, release-branch tag selection, and Lerna's fixed-version update and publication paths.
+tree-aware creation/deletion, release-branch tag selection, Lerna's fixed-version update and publication paths,
+`pacote` directory packing and tarball extraction, and `node-gyp` header download and extraction from a loopback server.
 The Lerna fixture verifies linked dependency ranges and the lockfile update, publishes only its two non-private packages to an ephemeral loopback registry, and inspects the submitted tarballs.
 It does not publish to a real registry or modify this repository. The existing offline CI matrix runs it on all four supported Node runtimes.
 
