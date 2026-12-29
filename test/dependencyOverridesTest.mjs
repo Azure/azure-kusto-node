@@ -303,19 +303,23 @@ test("pacote verifies remote tarballs whose bytes arrive after the tar end marke
         decompressionBomb.padding,
         decompressionBomb.level,
     );
-    const { baseUrl } = await serveWithDelayedTail(t, (requestPath) => {
-        if (requestPath === "/corrupt.tgz") {
-            return withCorruptGzipTrailer(tarball);
-        }
-        if (requestPath === "/padded.tgz") {
-            // Gunzip ignores bytes after the trailer and can end before the input does.
-            return Buffer.concat([tarball, Buffer.alloc(1024)]);
-        }
-        if (requestPath === "/bomb.tgz") {
-            return bomb;
-        }
-        return /^\/(valid|tampered)\.tgz$/.test(requestPath) ? tarball : undefined;
-    });
+    const { baseUrl, requests, closed } = await serveWithDelayedTail(
+        t,
+        (requestPath) => {
+            if (requestPath === "/corrupt.tgz" || requestPath === "/stalled.tgz") {
+                return withCorruptGzipTrailer(tarball);
+            }
+            if (requestPath === "/padded.tgz") {
+                // Gunzip ignores bytes after the trailer and can end before the input does.
+                return Buffer.concat([tarball, Buffer.alloc(1024)]);
+            }
+            if (requestPath === "/bomb.tgz") {
+                return bomb;
+            }
+            return /^\/(valid|tampered)\.tgz$/.test(requestPath) ? tarball : undefined;
+        },
+        ["/stalled.tgz"],
+    );
     /** @param {string} name @param {string} [expected] */
     const extractRemote = (name, expected) =>
         pacote.extract(`${baseUrl}/${name}.tgz`, path.join(fixture, name), {
@@ -337,6 +341,14 @@ test("pacote verifies remote tarballs whose bytes arrive after the tar end marke
     assert.equal(await readFile(path.join(fixture, "padded", "index.js"), "utf8"), "module.exports = 1;\n");
     // tar stops at the end marker, so only the gzip check sees the highly compressed padding after it.
     await assert.rejects(extractRemote("bomb"), /max decompression ratio exceeded/);
+
+    // A failed check cancels the request, even if the server never ends the response.
+    await assert.rejects(extractRemote("stalled"), { code: "Z_DATA_ERROR" });
+    const stalledRequests = requests.filter((requestPath) => requestPath === "/stalled.tgz");
+    for (let attempt = 0; closed.length < stalledRequests.length && attempt < 100; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.deepEqual(closed, stalledRequests);
 });
 
 test("node-gyp downloads and extracts Node headers with the patched tar consumer", { timeout: 60_000 }, async (t) => {
@@ -473,18 +485,29 @@ async function recordPaddedTarGzip(options, files, extraPadding = 0, level = 0) 
 /**
  * Serve loopback responses whose final bytes (the gzip trailer for archives) arrive after a delay,
  * so tar reaches the archive end marker while the response is still open.
+ * Paths listed in `stalled` send their whole body as a chunked response that never ends;
+ * `closed` lists the paths of those responses that the client closed.
  * @param {import("node:test").TestContext} t
  * @param {(requestPath: string) => Buffer | undefined} route
+ * @param {string[]} [stalled]
  */
-async function serveWithDelayedTail(t, route) {
+async function serveWithDelayedTail(t, route, stalled = []) {
     /** @type {string[]} */
     const requests = [];
+    /** @type {string[]} */
+    const closed = [];
     const server = createServer((request, response) => {
         const requestPath = request.url ?? "";
         requests.push(requestPath);
         const body = route(requestPath);
         if (!body) {
             response.writeHead(404).end();
+            return;
+        }
+        if (stalled.includes(requestPath)) {
+            response.once("close", () => closed.push(requestPath));
+            response.writeHead(200);
+            response.write(body);
             return;
         }
         const split = Math.max(body.length - 8, 0);
@@ -500,7 +523,7 @@ async function serveWithDelayedTail(t, route) {
     });
     const address = server.address();
     assert(address && typeof address !== "string");
-    return { baseUrl: `http://127.0.0.1:${address.port}`, requests };
+    return { baseUrl: `http://127.0.0.1:${address.port}`, requests, closed };
 }
 
 /** @param {string} directory */
