@@ -10,7 +10,7 @@ import { KustoIngestClient } from "../src/ingestClient.js";
 import { DataFormat, IngestionProperties } from "../src/ingestionProperties.js";
 import KustoManagedStreamingIngestClient from "../src/managedStreamingIngestClient.js";
 import { Readable } from "stream";
-import { CloudSettings, KustoConnectionStringBuilder } from "azure-kusto-data";
+import { CloudSettings, KustoConnectionStringBuilder, KustoDataErrors } from "azure-kusto-data";
 import assert from "assert";
 import uuidValidate from "uuid-validate";
 
@@ -158,6 +158,38 @@ describe("ManagedStreamingIngestClient", () => {
             await validateStream(queuedStub, [input], null);
             const queuedDescriptor = queuedStub.firstCall.args[0] as StreamDescriptor;
             assert.ok(queuedDescriptor.stream === input, "queued ingestion should receive the original Buffer so blob upload retries resend all bytes");
+        });
+
+        const createKustoApiError = (permanent: boolean) =>
+            new KustoDataErrors.KustoApiError(
+                { code: "BadRequest", message: "Streaming ingestion failed", "@permanent": permanent },
+                new Error("Request failed with status code 400") as unknown as ConstructorParameters<typeof KustoDataErrors.KustoApiError>[1],
+            );
+
+        it.concurrent("rethrows a permanent KustoApiError without retrying or falling back to queued", async () => {
+            const { managedClient, queuedStub, sandbox, streamStub } = getMockedClient();
+            const permanentError = createKustoApiError(true);
+            streamStub.rejects(permanentError);
+            queuedStub.rejects(new Error("Should not be called"));
+
+            await assert.rejects(
+                managedClient.ingestFromStream(Buffer.from("data"), { database: "db", table: "table", format: DataFormat.CSV }),
+                (err) => err === permanentError,
+            );
+
+            sandbox.assert.calledOnce(streamStub);
+            sandbox.assert.notCalled(queuedStub);
+        });
+
+        it.concurrent("retries a transient KustoApiError and falls back to queued", async () => {
+            const { managedClient, queuedStub, sandbox, streamStub } = getMockedClient();
+            streamStub.rejects(createKustoApiError(false));
+            queuedStub.resolves({} as IngestionResult);
+
+            await managedClient.ingestFromStream(Buffer.from("data"), { database: "db", table: "table", format: DataFormat.CSV });
+
+            sandbox.assert.calledThrice(streamStub);
+            sandbox.assert.calledOnce(queuedStub);
         });
 
         it.concurrent("streams a Buffer of exactly 4 MiB", async () => {

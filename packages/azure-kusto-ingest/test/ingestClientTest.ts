@@ -11,6 +11,10 @@ import { Client as KustoClient, KustoConnectionStringBuilder } from "azure-kusto
 import { Readable } from "stream";
 import sinon from "sinon";
 import { gunzipSync } from "zlib";
+import fs from "fs";
+import os from "os";
+import path from "path";
+import { IngestionResult } from "../src/ingestionResult.js";
 
 describe("KustoIngestClient", () => {
     describe("#constructor()", () => {
@@ -276,8 +280,24 @@ describe("KustoIngestClient", () => {
     });
 
     describe("#ingestFromFile()", () => {
-        it.concurrent("valid input", () => {
-            // TODO: not sure a unit test will be useful here
+        it("prepares and names the file using the client's default format", async () => {
+            const directory = fs.mkdtempSync(path.join(os.tmpdir(), "kusto-ingest-test-"));
+            const file = path.join(directory, "data.bin");
+            fs.writeFileSync(file, "not gzipped");
+            const client = new KustoIngestClient("https://cluster.kusto.windows.net", { database: "db", table: "table", format: DataFormat.PARQUET });
+            const upload = sinon.stub(client, "uploadToBlobWithRetry").resolves("https://account.blob.core.windows.net/container/blob");
+            sinon.stub(client, "ingestFromBlob").resolves({} as IngestionResult);
+
+            try {
+                await client.ingestFromFile(file);
+                sinon.assert.calledOnce(upload);
+                const [uploaded, blobName] = upload.firstCall.args;
+                assert.strictEqual(uploaded, file, "a Parquet file must be uploaded as-is, not gzipped");
+                assert.ok((blobName as string).endsWith("__data.bin"), `unexpected blob name ${blobName}`);
+            } finally {
+                client.close();
+                fs.rmSync(directory, { recursive: true, force: true });
+            }
         });
     });
 
