@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { access, mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { access, mkdtemp, mkdir, readdir, readFile, rm, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
@@ -349,6 +349,18 @@ test("pacote verifies remote tarballs whose bytes arrive after the tar end marke
         await new Promise((resolve) => setTimeout(resolve, 20));
     }
     assert.deepEqual(closed, stalledRequests);
+
+    // A local source keeps draining into the cache after a failed check, so the cache write
+    // completes and leaves no temporary file.
+    const corruptFile = path.join(fixture, "corrupt-local.tgz");
+    await writeFile(corruptFile, withCorruptGzipTrailer(tarball));
+    const fileCache = path.join(fixture, "file-cache");
+    await assert.rejects(pacote.extract(`file:${corruptFile}`, path.join(fixture, "file"), { cache: fileCache }), { code: "Z_DATA_ERROR" });
+    const cacheTemporaryFiles = () => readdir(path.join(fileCache, "tmp")).catch(() => []);
+    for (let attempt = 0; (await cacheTemporaryFiles()).length && attempt < 100; attempt++) {
+        await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+    assert.deepEqual(await cacheTemporaryFiles(), []);
 });
 
 test("node-gyp downloads and extracts Node headers with the patched tar consumer", { timeout: 60_000 }, async (t) => {

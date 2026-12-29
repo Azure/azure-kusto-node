@@ -62,7 +62,7 @@ Both read the archive through a pass-through `GzipCheck` stream via a non-destro
 The check takes more input only as fast as gunzip decodes it, completes when bytes such as zero padding follow the gzip trailer, and applies tar's default 1000:1 decompression ratio limit to the whole input:
 
 - `patches/pacote+21.5.3.patch`: directory packing wraps the created archive with `Readable.fromWeb`. Tarball extraction resolves only after extraction, the gzip check, and the integrity-checked source stream all succeed.
-  When extraction or the check fails, the source stream is destroyed, which cancels a remote tarball request instead of leaving the response open.
+  When extraction or the check fails, a remote tarball request is cancelled instead of leaving the response open, and any other source keeps draining so a shared cache write completes.
 - `patches/node-gyp+12.2.0.patch`: both the downloaded-headers and local `--tarball` paths use the gzip check, and the download's SHA-256 checksum covers every byte. The stream is destroyed if extraction fails.
 
 The private root's development-only `patch-package` tool applies these patches during `postinstall`, before the existing `prepublish` builds.
@@ -79,7 +79,7 @@ tree-aware creation/deletion, release-branch tag selection, Lerna's fixed-versio
 The loopback server delays the final bytes of record-padded archives, so the tests also cover remote integrity failures and checksums that arrive after the tar end marker.
 They also check, both for `pacote` remote extraction and for `node-gyp install --tarball`, that corrupt gzip trailers are rejected without an external checksum,
 that archives with bytes after the gzip trailer extract, and that highly compressed padding after the tar end marker exceeds the decompression ratio limit.
-A `pacote` failure must also close a corrupt remote response that the server never ends.
+A `pacote` failure must also close a corrupt remote response that the server never ends, and must not leave a cache temporary file for a corrupt local tarball.
 The Lerna fixture verifies linked dependency ranges and the lockfile update, publishes only its two non-private packages to an ephemeral loopback registry, and inspects the submitted tarballs.
 It does not publish to a real registry or modify this repository. The existing offline CI matrix runs it on all four supported Node runtimes.
 

@@ -19,7 +19,7 @@ index 04846eb..0047b68 100644
        .catch(er => stream.emit('error', er))
      return stream
 diff --git a/node_modules/pacote/lib/fetcher.js b/node_modules/pacote/lib/fetcher.js
-index 8324f46..c76c10b 100644
+index 8324f46..5b3085a 100644
 --- a/node_modules/pacote/lib/fetcher.js
 +++ b/node_modules/pacote/lib/fetcher.js
 @@ -5,6 +5,9 @@
@@ -111,23 +111,22 @@ index 8324f46..c76c10b 100644
  class FetcherBase {
    constructor (spec, opts) {
      if (!opts || typeof opts !== 'object') {
-@@ -319,9 +394,13 @@ class FetcherBase {
+@@ -319,9 +394,12 @@ class FetcherBase {
            this.spec
          }. Extracting by manifest.`)
        }
 -      return this.resolve().then(() => promiseRetry(tryAgain =>
 -        streamHandler(this.#istream(this[_.tarballFromResolved]()))
 +      return this.resolve().then(() => promiseRetry(tryAgain => {
-+        // Destroy the source when the handler fails, so a remote fetch that it stopped reading
-+        // is cancelled instead of left open.
++        // Cancel a remote request when the handler fails, instead of leaving the response open.
 +        const source = this[_.tarballFromResolved]()
 +        return streamHandler(this.#istream(source))
            .catch(streamErr => {
-+            source.destroy?.()
++            source[_.cancelTarball]?.()
            // Most likely data integrity.  A cache ENOENT error is unlikely
            // here, since we're definitely not reading from the cache, but it
            // IS possible that the fetch subsystem accessed the cache, and the
-@@ -333,7 +412,8 @@ class FetcherBase {
+@@ -333,7 +411,8 @@ class FetcherBase {
                return this.cleanupCached().then(() => tryAgain(streamErr))
              }
              throw streamErr
@@ -137,7 +136,7 @@ index 8324f46..c76c10b 100644
      }
  
      return fromCache ? fromCache.catch(fromResolved) : fromResolved()
-@@ -382,27 +462,32 @@ class FetcherBase {
+@@ -382,27 +461,38 @@ class FetcherBase {
    }
  
    #extract (dest, tarball) {
@@ -165,10 +164,7 @@ index 8324f46..c76c10b 100644
 +    const source = new Promise((resolve, reject) => {
 +      tarball.on('end', resolve)
 +      tarball.on('error', reject)
-     })
--
--    tarball.pipe(extractor)
--    return p
++    })
 +    const checked = new GzipCheck()
 +    tarball.on('error', er => checked.destroy(er))
 +    tarball.pipe(checked)
@@ -186,26 +182,31 @@ index 8324f46..c76c10b 100644
 +      resolved: this.resolved,
 +      integrity: this.integrity && String(this.integrity),
 +      from: this.from,
-+    }))
++    }), er => {
++      // Keep reading the source without the failed check, so that a cache write that shares it
++      // completes and releases its temporary file.
++      tarball.unpipe(checked)
++      tarball.resume()
++      throw er
+     })
+-
+-    tarball.pipe(extractor)
+-    return p
    }
  
    // always ensure that entries are at least as permissive as our configured
 diff --git a/node_modules/pacote/lib/remote.js b/node_modules/pacote/lib/remote.js
-index bd321e6..0d2505a 100644
+index bd321e6..50b78ba 100644
 --- a/node_modules/pacote/lib/remote.js
 +++ b/node_modules/pacote/lib/remote.js
-@@ -31,19 +31,32 @@ class RemoteFetcher extends Fetcher {
+@@ -31,19 +31,28 @@ class RemoteFetcher extends Fetcher {
      const stream = new Minipass()
      stream.hasIntegrityEmitter = true
  
-+    // Destroying the stream, as tarballStream does when its consumer fails, cancels the request
-+    // so that the response does not stay open.
++    // tarballStream cancels the request when its consumer fails, so that the response does not
++    // stay open.
 +    const controller = new AbortController()
-+    const destroy = stream.destroy
-+    stream.destroy = function (er) {
-+      controller.abort(er)
-+      return destroy.call(this, er)
-+    }
++    stream[_.cancelTarball] = () => controller.abort()
 +    const forwardError = er => controller.signal.aborted || stream.emit('error', er)
 +
      const fetchOpts = {
@@ -228,7 +229,7 @@ index bd321e6..0d2505a 100644
        )
  
        res.body.on('integrity', i => {
-@@ -52,7 +65,7 @@ class RemoteFetcher extends Fetcher {
+@@ -52,7 +61,7 @@ class RemoteFetcher extends Fetcher {
        })
  
        res.body.pipe(stream)
@@ -237,3 +238,14 @@ index bd321e6..0d2505a 100644
  
      return stream
    }
+diff --git a/node_modules/pacote/lib/util/protected.js b/node_modules/pacote/lib/util/protected.js
+index e05203b..f76d57c 100644
+--- a/node_modules/pacote/lib/util/protected.js
++++ b/node_modules/pacote/lib/util/protected.js
+@@ -1,5 +1,6 @@
+ module.exports = {
+   cacheFetches: Symbol.for('pacote.Fetcher._cacheFetches'),
++  cancelTarball: Symbol.for('pacote.Fetcher._cancelTarball'),
+   readPackageJson: Symbol.for('package.Fetcher._readPackageJson'),
+   tarballFromResolved: Symbol.for('pacote.Fetcher._tarballFromResolved'),
+ }
