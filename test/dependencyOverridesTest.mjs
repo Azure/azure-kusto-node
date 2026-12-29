@@ -22,7 +22,7 @@ const { glob, globAsync } = require("nx/src/generators/utils/glob");
 const PackageJson = require(require.resolve("@npmcli/package-json"));
 /** @type {(options: { cwd: string, pkg: { workspaces: string[] } }) => Promise<Map<string, string>>} */
 const mapWorkspaces = require(require.resolve("@npmcli/map-workspaces"));
-const { t: listTar } = require("tar");
+const { entries: tarEntries } = require("tar");
 const execute = promisify(execFile);
 
 test("Nx matches project and file globs with the overridden minimatch", () => {
@@ -295,16 +295,8 @@ async function readJson(filename) {
 async function readTar(archive) {
     /** @type {Map<string, string>} */
     const files = new Map();
-    const parser = listTar({
-        onReadEntry(entry) {
-            /** @type {Buffer[]} */
-            const chunks = [];
-            entry.on("data", (chunk) => chunks.push(chunk));
-            entry.on("end", () => files.set(entry.path, Buffer.concat(chunks).toString("utf8")));
-        },
-    });
-    const complete = once(parser, "end");
-    parser.end(archive);
-    await complete;
+    for await (const entry of tarEntries(archive)) {
+        files.set(entry.path, await entry.text());
+    }
     return files;
 }

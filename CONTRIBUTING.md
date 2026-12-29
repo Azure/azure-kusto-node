@@ -33,16 +33,19 @@ The published SDK runtime dependency declarations are unchanged, and the private
 
 ### Security overrides
 
-Most dependency overrides preserve the consumer's major version. Two development-tool exceptions intentionally exceed declared ranges:
+Most dependency overrides preserve the consumer's major version. Three development-tool exceptions intentionally exceed declared ranges:
 
 | Requested major | Selected release | Consumers                                                         |
 | --------------- | ---------------- | ----------------------------------------------------------------- |
 | Glob 11/13      | 14.0.6           | `@npmcli/package-json`, `@npmcli/map-workspaces`, `cacache`       |
-| minimatch 10    | 11.0.8           | Arborist, workspace mapping, TUF models, `ignore-walk`, Nx/devkit |
+| minimatch 10    | 11.0.10          | Arborist, workspace mapping, TUF models, `ignore-walk`, Nx/devkit |
+| tar 7           | 8.0.2            | Lerna, `pacote`, `node-gyp`                                       |
 
 Glob 11.1.0/13.0.7 and minimatch 10.2.6 are still affected by
 [Glob cancellation bypass](https://github.com/advisories/GHSA-3g3m-2fjr-6pw4) and
 [minimatch globparts amplification](https://github.com/advisories/GHSA-g3hv-75wg-m249), respectively.
+Every tar 7 release is affected by tar advisories fixed only in 8.0.0 or later (for example
+[GHSA-7c32-79xj-j3jp](https://github.com/advisories/GHSA-7c32-79xj-j3jp)), and no Lerna, `pacote`, or `node-gyp` release within the supported Node range requires tar 8.
 Keeping those maintenance releases reintroduces transitive audit findings, so these are security-driven cross-major upgrades, not guarantees of semver compatibility.
 The selectors name only the affected requested majors; future consumer majors are not automatically overridden.
 
@@ -57,6 +60,13 @@ The private root's development-only `patch-package` tool applies the patch durin
 After a development install using `--ignore-scripts`, run `npm run postinstall` before using the build/release tools.
 Production-only installs still use `npm ci --omit=dev --ignore-scripts` and do not install Nx or the patch tool.
 Remove the patch and patch tool when a compatible stable Nx release containing the upstream fix is available within Lerna's supported range.
+
+tar 8 changes the streaming API: `create()` without a file returns a web `ReadableStream`, and `extract()` returns a promise.
+Lerna's own packing (`tar.create` written to a temporary file, then `tar.list`) is compatible and is covered by the Lerna publication test below.
+`pacote` tarball packing/extraction and `node-gyp` header installation still use the tar 7 API and fail under tar 8, but no repository workflow reaches them:
+Lerna uses `pacote` only for registry metadata (`manifest`/`packument`), no workspace builds a native addon, and the release workflow's `npm pack` uses npm's bundled tar.
+Do not add workflows that extract packages through Lerna/`pacote` or build native addons while this override is in place.
+Remove the tar override only once every installed consumer (Lerna, `pacote`, and `node-gyp`) depends on a patched tar release within the supported Node range.
 
 Run `npm run testDependencyOverrides` when changing these exceptions, in addition to the normal build/test checks.
 It exercises npm's workspace and package-metadata discovery, Nx's include/exclude, brace, extglob, and dot-path matching,

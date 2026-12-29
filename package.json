@@ -98,11 +98,11 @@
         "js-yaml@3": "3.15.2",
         "js-yaml@4": "4.3.2",
         "minimatch@3": "3.1.5",
-        "minimatch@10": "11.0.8",
-        "minimatch@11": "11.0.8",
+        "minimatch@10": "11.0.10",
+        "minimatch@11": "11.0.10",
         "pacote": "21.5.3",
         "sigstore": "4.1.1",
-        "tar": "7.5.23",
+        "tar@7": "8.0.2",
         "websocket-driver": "0.7.5",
         "ws": "8.23.0"
     }
