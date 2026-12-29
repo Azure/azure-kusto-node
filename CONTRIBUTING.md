@@ -66,7 +66,7 @@ Lerna's own packing (`tar.create` written to a temporary file, then `tar.list`) 
 `pacote` tarball packing/extraction and `node-gyp` header installation still use the tar 7 API and fail under tar 8, but no repository workflow reaches them:
 Lerna uses `pacote` only for registry metadata (`manifest`/`packument`), no workspace builds a native addon, and the release workflow's `npm pack` uses npm's bundled tar.
 Do not add workflows that extract packages through Lerna/`pacote` or build native addons while this override is in place.
-Remove the tar override once Lerna and `pacote` support tar 8 within the supported Node range.
+Remove the tar override only once every installed consumer (Lerna, `pacote`, and `node-gyp`) depends on a patched tar release within the supported Node range.
 
 Run `npm run testDependencyOverrides` when changing these exceptions, in addition to the normal build/test checks.
 It exercises npm's workspace and package-metadata discovery, Nx's include/exclude, brace, extglob, and dot-path matching,
