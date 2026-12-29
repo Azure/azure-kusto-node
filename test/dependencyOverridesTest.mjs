@@ -294,8 +294,13 @@ test("pacote verifies remote tarballs whose bytes arrive after the tar end marke
     await writeFile(path.join(source, "index.js"), "module.exports = 1;\n");
     const tarball = await recordPaddedTarGzip({ cwd: source, prefix: "package/" }, ["package.json", "index.js"]);
     const integrity = `sha512-${createHash("sha512").update(tarball).digest("base64")}`;
-    const { baseUrl } = await serveWithDelayedTail(t, (requestPath) => (/^\/(valid|tampered)\.tgz$/.test(requestPath) ? tarball : undefined));
-    /** @param {string} name @param {string} expected */
+    const { baseUrl } = await serveWithDelayedTail(t, (requestPath) => {
+        if (requestPath === "/corrupt.tgz") {
+            return withCorruptGzipTrailer(tarball);
+        }
+        return /^\/(valid|tampered)\.tgz$/.test(requestPath) ? tarball : undefined;
+    });
+    /** @param {string} name @param {string} [expected] */
     const extractRemote = (name, expected) =>
         pacote.extract(`${baseUrl}/${name}.tgz`, path.join(fixture, name), {
             cache: path.join(fixture, `${name}-cache`),
@@ -309,6 +314,8 @@ test("pacote verifies remote tarballs whose bytes arrive after the tar end marke
 
     const otherIntegrity = `sha512-${createHash("sha512").update("different content").digest("base64")}`;
     await assert.rejects(extractRemote("tampered", otherIntegrity), { code: "EINTEGRITY" });
+    // Without an expected integrity, the gzip trailer is the only check that the archive is intact.
+    await assert.rejects(extractRemote("corrupt"), { code: "Z_DATA_ERROR" });
 });
 
 test("node-gyp downloads and extracts Node headers with the patched tar consumer", { timeout: 60_000 }, async (t) => {
@@ -316,12 +323,8 @@ test("node-gyp downloads and extracts Node headers with the patched tar consumer
     t.after(() => rm(fixture, { recursive: true, force: true }));
     const version = "22.0.0";
     const headersRoot = path.join(fixture, "headers", `node-v${version}`);
-    await mkdir(path.join(headersRoot, "include", "node"), { recursive: true });
-    await writeFile(path.join(headersRoot, "include", "node", "node.h"), "// fixture header\n");
-    await writeFile(path.join(headersRoot, "common.gypi"), "{}\n");
-    await writeFile(path.join(headersRoot, "README.md"), "Filtered out by node-gyp.\n");
     const headersName = `node-v${version}-headers.tar.gz`;
-    const headers = await recordPaddedTarGzip({ cwd: path.join(fixture, "headers") }, [`node-v${version}`]);
+    const headers = await nodeHeadersTarball(headersRoot);
     const nodeLib = Buffer.from("fixture node.lib\n");
     const sha256 = (/** @type {Buffer} */ data) => createHash("sha256").update(data).digest("hex");
     const shasums = [`${sha256(headers)}  ${headersName}`, ...["x86", "x64", "arm64"].map((arch) => `${sha256(nodeLib)}  win-${arch}/node.lib`)].join("\n");
@@ -348,16 +351,86 @@ test("node-gyp downloads and extracts Node headers with the patched tar consumer
     await assert.rejects(access(path.join(installed, "README.md")), { code: "ENOENT" });
 });
 
+test("node-gyp validates the gzip trailer of local header tarballs with the patched tar consumer", { timeout: 60_000 }, async (t) => {
+    const fixture = await mkdtemp(path.join(tmpdir(), "kusto-node-gyp-local-"));
+    t.after(() => rm(fixture, { recursive: true, force: true }));
+    const version = "22.0.0";
+    // Padding larger than a file read puts the gzip trailer in a later chunk than the tar end marker.
+    const headers = await nodeHeadersTarball(path.join(fixture, "headers", `node-v${version}`), 1024 * 1024);
+    const validTarball = path.join(fixture, "valid.tar.gz");
+    const corruptTarball = path.join(fixture, "corrupt.tar.gz");
+    await writeFile(validTarball, headers);
+    await writeFile(corruptTarball, withCorruptGzipTrailer(headers));
+    // Windows installs still download node.lib and its checksum.
+    const nodeLib = Buffer.from("fixture node.lib\n");
+    const libSum = createHash("sha256").update(nodeLib).digest("hex");
+    const { baseUrl } = await serveWithDelayedTail(t, (requestPath) => {
+        if (requestPath === `/v${version}/SHASUMS256.txt`) {
+            return Buffer.from(["x86", "x64", "arm64"].map((arch) => `${libSum}  win-${arch}/node.lib`).join("\n") + "\n");
+        }
+        return /^\/v[\d.]+\/win-(x86|x64|arm64)\/node\.lib$/.test(requestPath) ? nodeLib : undefined;
+    });
+    /** @param {string} tarball @param {string} devDir */
+    const install = (tarball, devDir) =>
+        execute(
+            process.execPath,
+            [
+                require.resolve("node-gyp/bin/node-gyp.js"),
+                "install",
+                `--target=${version}`,
+                `--tarball=${tarball}`,
+                `--dist-url=${baseUrl}`,
+                `--devdir=${devDir}`,
+            ],
+            { cwd: fixture, env: { ...fixtureEnvironment(fixture), NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" }, timeout: 45_000 },
+        );
+
+    const validDevDir = path.join(fixture, "valid-devdir");
+    await install(validTarball, validDevDir);
+    assert.equal(await readFile(path.join(validDevDir, version, "include", "node", "node.h"), "utf8"), "// fixture header\n");
+
+    const corruptDevDir = path.join(fixture, "corrupt-devdir");
+    await assert.rejects(install(corruptTarball, corruptDevDir), (/** @type {{ stderr?: string }} */ error) => /incorrect data check/.test(error.stderr ?? ""));
+    await assert.rejects(access(path.join(corruptDevDir, version, "include", "node", "node.h")), { code: "ENOENT" });
+});
+
+/**
+ * Write a minimal Node headers tree and return it as a record-padded gzip archive.
+ * @param {string} headersRoot
+ * @param {number} [extraPadding]
+ */
+async function nodeHeadersTarball(headersRoot, extraPadding = 0) {
+    await mkdir(path.join(headersRoot, "include", "node"), { recursive: true });
+    await writeFile(path.join(headersRoot, "include", "node", "node.h"), "// fixture header\n");
+    await writeFile(path.join(headersRoot, "common.gypi"), "{}\n");
+    await writeFile(path.join(headersRoot, "README.md"), "Filtered out by node-gyp.\n");
+    return recordPaddedTarGzip({ cwd: path.dirname(headersRoot) }, [path.basename(headersRoot)], extraPadding);
+}
+
+/**
+ * Flip the gzip CRC32 trailer bytes, leaving the compressed tar entries intact.
+ * @param {Buffer} archive
+ */
+function withCorruptGzipTrailer(archive) {
+    const corrupt = Buffer.from(archive);
+    for (let index = corrupt.length - 8; index < corrupt.length - 4; index++) {
+        corrupt[index] ^= 0xff;
+    }
+    return corrupt;
+}
+
 /**
  * Create a gzipped archive padded to 10 KiB records like GNU tar, so zero bytes follow the tar end marker.
  * Stored (level 0) deflate keeps that padding in the compressed bytes ahead of the gzip trailer.
  * @param {{ cwd: string, prefix?: string }} options
  * @param {string[]} files
+ * @param {number} [extraPadding] additional zero bytes (rounded up to whole records) after the end marker
  */
-async function recordPaddedTarGzip(options, files) {
+async function recordPaddedTarGzip(options, files, extraPadding = 0) {
     const archive = Buffer.from(await new Response(createTar({ ...options, portable: true }, files)).arrayBuffer());
     const recordSize = 10_240;
-    return gzipSync(Buffer.concat([archive, Buffer.alloc(recordSize - (archive.length % recordSize))]), { level: 0 });
+    const padding = recordSize - (archive.length % recordSize) + Math.ceil(extraPadding / recordSize) * recordSize;
+    return gzipSync(Buffer.concat([archive, Buffer.alloc(padding)]), { level: 0 });
 }
 
 /**

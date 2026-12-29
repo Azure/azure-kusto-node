@@ -1,46 +1,125 @@
 diff --git a/node_modules/node-gyp/lib/install.js b/node_modules/node-gyp/lib/install.js
-index 3580cdd..0c17329 100644
+index 3580cdd..0442fec 100644
 --- a/node_modules/node-gyp/lib/install.js
 +++ b/node_modules/node-gyp/lib/install.js
-@@ -223,21 +223,30 @@ async function install (gyp, argv) {
+@@ -1,12 +1,13 @@
+ 'use strict'
+ 
+-const { createWriteStream, promises: fs } = require('graceful-fs')
++const { createReadStream, createWriteStream, promises: fs } = require('graceful-fs')
+ const os = require('os')
+ const { backOff } = require('exponential-backoff')
+ const tar = require('tar')
+ const path = require('path')
+ const { Transform, promises: { pipeline } } = require('stream')
+ const crypto = require('crypto')
++const { createGunzip } = require('zlib')
+ const log = require('./log')
+ const semver = require('semver')
+ const { download } = require('./download')
+@@ -208,8 +209,7 @@ async function install (gyp, argv) {
+     try {
+       if (shouldDownloadTarball) {
+         if (tarPath) {
+-          await tar.extract({
+-            file: tarPath,
++          await extractArchive([createReadStream(tarPath)], {
+             strip: 1,
+             filter: isValid,
+             onwarn,
+@@ -223,21 +223,20 @@ async function install (gyp, argv) {
                throw new Error(`${res.status} response downloading ${release.tarballUrl}`)
              }
  
 -            await pipeline(
--              res.body,
--              // content checksum
--              new ShaSum((_, checksum) => {
--                const filename = path.basename(release.tarballUrl).trim()
--                contentShasums[filename] = checksum
--                log.verbose('content checksum', filename, checksum)
++            await extractArchive([
+               res.body,
+               // content checksum
+               new ShaSum((_, checksum) => {
+                 const filename = path.basename(release.tarballUrl).trim()
+                 contentShasums[filename] = checksum
+                 log.verbose('content checksum', filename, checksum)
 -              }),
 -              tar.extract({
-+            // tar 8 reads the archive from `input` and returns a promise instead of a writable stream.
-+            // It stops reading at the tar end marker, so give it a non-destroying iterator and then
-+            // drain the rest of the response so the checksum covers every downloaded byte.
-+            const checksum = new ShaSum((_, checksum) => {
-+              const filename = path.basename(release.tarballUrl).trim()
-+              contentShasums[filename] = checksum
-+              log.verbose('content checksum', filename, checksum)
-+            })
-+            const downloaded = pipeline(res.body, checksum)
-+            downloaded.catch(() => {})
-+            try {
-+              await tar.extract({
-                 strip: 1,
-                 cwd: tarExtractDir,
-                 filter: isValid,
+-                strip: 1,
+-                cwd: tarExtractDir,
+-                filter: isValid,
 -                onwarn
-+                onwarn,
-+                input: checksum.iterator({ destroyOnReturn: false })
                })
 -            )
-+            } catch (err) {
-+              checksum.destroy(err)
-+              throw err
-+            }
-+            checksum.resume()
-+            await downloaded
++            ], {
++              strip: 1,
++              cwd: tarExtractDir,
++              filter: isValid,
++              onwarn
++            })
            } catch (err) {
            // something went wrong downloading the tarball?
              if (err.code === 'ENOTFOUND') {
+@@ -407,5 +406,66 @@ class ShaSum extends Transform {
+   }
+ }
+ 
++// tar 8 stops reading at the tar end marker without decoding the rest of its input, so it never
++// checks the gzip trailer. Pass the archive through unchanged and, for gzip input, also decode it
++// to the end so that a corrupt trailer fails the stream.
++class GzipCheck extends Transform {
++  #head = []
++  #headLength = 0
++  #gunzip = null
++
++  _transform (chunk, _, callback) {
++    if (this.#head) {
++      this.#head.push(chunk)
++      this.#headLength += chunk.length
++      if (this.#headLength < 2) {
++        return callback()
++      }
++      chunk = Buffer.concat(this.#head)
++      this.#head = null
++      if (chunk[0] === 0x1f && chunk[1] === 0x8b) {
++        this.#gunzip = createGunzip()
++        this.#gunzip.on('error', (err) => this.destroy(err))
++        this.#gunzip.resume()
++      }
++    }
++    this.#gunzip?.write(chunk)
++    callback(null, chunk)
++  }
++
++  _flush (callback) {
++    if (this.#head) {
++      this.push(Buffer.concat(this.#head))
++    }
++    if (!this.#gunzip) {
++      return callback()
++    }
++    this.#gunzip.once('end', () => callback())
++    this.#gunzip.end()
++  }
++
++  _destroy (err, callback) {
++    this.#gunzip?.destroy()
++    callback(err)
++  }
++}
++
++// tar 8 reads the archive from `input` and returns a promise instead of a writable stream.
++// It stops reading at the tar end marker, so read through a non-destroying iterator, then
++// drain the rest so that checksums and the gzip trailer cover every byte of the archive.
++async function extractArchive (streams, options) {
++  const checked = new GzipCheck()
++  const read = pipeline(...streams, checked)
++  read.catch(() => {})
++  try {
++    await tar.extract({ ...options, input: checked.iterator({ destroyOnReturn: false }) })
++  } catch (err) {
++    checked.destroy(err)
++    throw err
++  }
++  checked.resume()
++  await read
++}
++
+ module.exports = install
+ module.exports.usage = 'Install node development files for the specified node version.'

@@ -56,11 +56,12 @@ project selection, tree-aware globs, and release-branch matching now use `Minima
 This allows Nx and `@nx/devkit` to use the patched minimatch 11 release without changing the Lerna/Nx versions or the minimum Node version.
 
 tar 8 returns a web `ReadableStream` from `create()` without a file, and its `extract()` reads the archive from the `input` option and returns a promise instead of a writable stream.
-`extract()` also stops reading at the tar end marker, which can come before the end of a response (for example, GNU tar record padding).
-Lerna's own `tar.create`/`tar.list` calls are compatible, but `pacote` and `node-gyp` still use the tar 7 stream API. The versioned patches adapt only those call sites:
+`extract()` also stops reading at the tar end marker, which can come before the end of a response (for example, GNU tar record padding). Because it stops decoding there too, it never checks the gzip CRC/length trailer.
+Lerna's own `tar.create`/`tar.list` calls are compatible, but `pacote` and `node-gyp` still use the tar 7 stream API. The versioned patches adapt only those call sites.
+Both read the archive through a pass-through `GzipCheck` stream via a non-destroying iterator. After tar settles, they drain the rest of the input so gzip input is decoded to the end, and a corrupt trailer fails the operation:
 
-- `patches/pacote+21.5.3.patch`: directory packing wraps the created archive with `Readable.fromWeb`, and tarball extraction passes the fetched stream as `input`, then drains it and waits for its integrity check before resolving.
-- `patches/node-gyp+12.2.0.patch`: the downloaded-headers path passes a non-destroying iterator of the checksum stream as `input`, then drains the rest of the response so the checksum covers every byte, destroying the stream if extraction fails.
+- `patches/pacote+21.5.3.patch`: directory packing wraps the created archive with `Readable.fromWeb`. Tarball extraction resolves only after extraction, the gzip check, and the integrity-checked source stream all succeed.
+- `patches/node-gyp+12.2.0.patch`: both the downloaded-headers and local `--tarball` paths use the gzip check, and the download's SHA-256 checksum covers every byte. The stream is destroyed if extraction fails.
 
 The private root's development-only `patch-package` tool applies these patches during `postinstall`, before the existing `prepublish` builds.
 `--error-on-fail` makes installation fail if the patch cannot be applied; do not suppress a patch failure.
@@ -74,6 +75,7 @@ It exercises npm's workspace and package-metadata discovery, Nx's include/exclud
 tree-aware creation/deletion, release-branch tag selection, Lerna's fixed-version update and publication paths,
 `pacote` directory packing and tarball extraction, and `node-gyp` header download and extraction from a loopback server.
 The loopback server delays the final bytes of record-padded archives, so the tests also cover remote integrity failures and checksums that arrive after the tar end marker.
+They also check that corrupt gzip trailers are rejected without an external checksum, both for `pacote` remote extraction and for `node-gyp install --tarball`.
 The Lerna fixture verifies linked dependency ranges and the lockfile update, publishes only its two non-private packages to an ephemeral loopback registry, and inspects the submitted tarballs.
 It does not publish to a real registry or modify this repository. The existing offline CI matrix runs it on all four supported Node runtimes.
 

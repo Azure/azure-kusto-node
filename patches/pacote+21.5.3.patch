@@ -19,10 +19,71 @@ index 04846eb..e71bf66 100644
        .catch(er => stream.emit('error', er))
      return stream
 diff --git a/node_modules/pacote/lib/fetcher.js b/node_modules/pacote/lib/fetcher.js
-index 8324f46..c2a62e2 100644
+index 8324f46..42a312c 100644
 --- a/node_modules/pacote/lib/fetcher.js
 +++ b/node_modules/pacote/lib/fetcher.js
-@@ -382,27 +382,24 @@ class FetcherBase {
+@@ -5,6 +5,9 @@
+ 
+ const { basename, dirname } = require('node:path')
+ const { rm, mkdir } = require('node:fs/promises')
++const { Transform } = require('node:stream')
++const { finished } = require('node:stream/promises')
++const { createGunzip } = require('node:zlib')
+ const PackageJson = require('@npmcli/package-json')
+ const cacache = require('cacache')
+ const fsm = require('fs-minipass')
+@@ -24,6 +27,50 @@ const removeTrailingSlashes = require('./util/trailing-slashes.js')
+ const packageJsonPrepare = (p) => PackageJson.prepare(p).then(pkg => pkg.content)
+ const packageJsonNormalize = (p) => PackageJson.normalize(p).then(pkg => pkg.content)
+ 
++// tar 8 stops reading at the tar end marker without decoding the rest of its input, so it never
++// checks the gzip trailer. Pass the archive through unchanged and, for gzip input, also decode it
++// to the end so that a corrupt trailer fails the stream.
++class GzipCheck extends Transform {
++  #head = []
++  #headLength = 0
++  #gunzip = null
++
++  _transform (chunk, _, callback) {
++    if (this.#head) {
++      this.#head.push(chunk)
++      this.#headLength += chunk.length
++      if (this.#headLength < 2) {
++        return callback()
++      }
++      chunk = Buffer.concat(this.#head)
++      this.#head = null
++      if (chunk[0] === 0x1f && chunk[1] === 0x8b) {
++        this.#gunzip = createGunzip()
++        this.#gunzip.on('error', er => this.destroy(er))
++        this.#gunzip.resume()
++      }
++    }
++    this.#gunzip?.write(chunk)
++    callback(null, chunk)
++  }
++
++  _flush (callback) {
++    if (this.#head) {
++      this.push(Buffer.concat(this.#head))
++    }
++    if (!this.#gunzip) {
++      return callback()
++    }
++    this.#gunzip.once('end', () => callback())
++    this.#gunzip.end()
++  }
++
++  _destroy (er, callback) {
++    this.#gunzip?.destroy()
++    callback(er)
++  }
++}
++
+ class FetcherBase {
+   constructor (spec, opts) {
+     if (!opts || typeof opts !== 'object') {
+@@ -382,27 +429,32 @@ class FetcherBase {
    }
  
    #extract (dest, tarball) {
@@ -37,27 +98,37 @@ index 8324f46..c2a62e2 100644
 -      })
 -
 -      extractor.on('error', er => {
+-        log.warn('tar', er.message)
+-        log.silly('tar', er)
+-        reject(er)
+-      })
+-
+-      tarball.on('error', er => reject(er))
 +    // tar 8 reads the archive from `input` and returns a promise instead of a writable stream.
-+    // It can settle at the tar end marker before the fetched stream ends, so drain the rest of
-+    // the integrity-checked stream and wait for it before resolving.
-+    const drained = new Promise((resolve, reject) => {
++    // It can settle at the tar end marker before the fetched stream ends, so read through a
++    // non-destroying iterator, then drain the rest through the gzip check and wait for the
++    // integrity-checked stream before resolving.
++    const source = new Promise((resolve, reject) => {
 +      tarball.on('end', resolve)
 +      tarball.on('error', reject)
 +    })
-+    const extracted = tar.x({ ...this.#tarxOptions({ cwd: dest }), input: tarball })
-+      .then(() => tarball.resume(), er => {
-         log.warn('tar', er.message)
-         log.silly('tar', er)
--        reject(er)
-+        throw er
-       })
--
--      tarball.on('error', er => reject(er))
--    })
++    const checked = new GzipCheck()
++    tarball.on('error', er => checked.destroy(er))
++    tarball.pipe(checked)
++    const drained = finished(checked)
++    const extracted = tar.x({
++      ...this.#tarxOptions({ cwd: dest }),
++      input: checked.iterator({ destroyOnReturn: false }),
++    }).then(() => checked.resume(), er => {
++      checked.destroy()
++      log.warn('tar', er.message)
++      log.silly('tar', er)
++      throw er
+     })
 -
 -    tarball.pipe(extractor)
 -    return p
-+    return Promise.all([extracted, drained]).then(() => ({
++    return Promise.all([extracted, source, drained]).then(() => ({
 +      resolved: this.resolved,
 +      integrity: this.integrity && String(this.integrity),
 +      from: this.from,
