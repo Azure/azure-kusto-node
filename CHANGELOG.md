@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- Remediate Dependabot alerts in development tooling dependencies (not shipped with the SDKs): override `tar` to 8.0.2 and `minimatch` 10/11 to 11.0.10, and patch `pacote` and `node-gyp` for the tar 8 stream API.
+- Remediate Dependabot alerts in development tooling dependencies (not shipped with the SDKs): override `tar` to 8.0.2 and `minimatch` 10/11 to 11.0.10.
 
 ## [8.0.1] - 2026-11-26
 

@@ -55,32 +55,22 @@ backports the three matching-path changes from [upstream Nx PR #37730](https://g
 project selection, tree-aware globs, and release-branch matching now use `Minimatch` instances and their `match` method.
 This allows Nx and `@nx/devkit` to use the patched minimatch 11 release without changing the Lerna/Nx versions or the minimum Node version.
 
-tar 8 returns a web `ReadableStream` from `create()` without a file, and its `extract()` reads the archive from the `input` option and returns a promise instead of a writable stream.
-`extract()` also stops reading at the tar end marker, which can come before the end of a response (for example, GNU tar record padding). Because it stops decoding there too, it never checks the gzip CRC/length trailer.
-Lerna's own `tar.create`/`tar.list` calls are compatible, but `pacote` and `node-gyp` still use the tar 7 stream API. The versioned patches adapt only those call sites.
-Both read the archive through a pass-through `GzipCheck` stream via a non-destroying iterator. After tar settles, they drain the rest of the input so gzip input is decoded to the end, and a corrupt trailer fails the operation.
-The check takes more input only as fast as gunzip decodes it, completes when bytes such as zero padding follow the gzip trailer, and applies tar's default 1000:1 decompression ratio limit to the whole input:
-
-- `patches/pacote+21.5.3.patch`: directory packing wraps the created archive with `Readable.fromWeb`. Tarball extraction resolves only after extraction, the gzip check, and the integrity-checked source stream all succeed.
-  When extraction or the check fails, a remote tarball request is cancelled instead of leaving the response open, and any other source keeps draining so a shared cache write completes.
-  Cancelling a request that also feeds pacote's cache (for example, a registry tarball) fails that cache write, so cacache removes its temporary file.
-- `patches/node-gyp+12.2.0.patch`: both the downloaded-headers and local `--tarball` paths use the gzip check, and the download's SHA-256 checksum covers every byte. The stream is destroyed if extraction fails.
-
-The private root's development-only `patch-package` tool applies these patches during `postinstall`, before the existing `prepublish` builds.
+The private root's development-only `patch-package` tool applies the patch during `postinstall`, before the existing `prepublish` builds.
 `--error-on-fail` makes installation fail if the patch cannot be applied; do not suppress a patch failure.
 After a development install using `--ignore-scripts`, run `npm run postinstall` before using the build/release tools.
 Production-only installs still use `npm ci --omit=dev --ignore-scripts` and do not install Nx or the patch tool.
 Remove the patch and patch tool when a compatible stable Nx release containing the upstream fix is available within Lerna's supported range.
-Likewise, remove the `pacote` and `node-gyp` patches once releases supporting tar 8 are available within the supported Node range.
+
+tar 8 changes the streaming API: `create()` without a file returns a web `ReadableStream`, and `extract()` returns a promise.
+Lerna's own packing (`tar.create` written to a temporary file, then `tar.list`) is compatible and is covered by the Lerna publication test below.
+`pacote` tarball packing/extraction and `node-gyp` header installation still use the tar 7 API and fail under tar 8, but no repository workflow reaches them:
+Lerna uses `pacote` only for registry metadata (`manifest`/`packument`), no workspace builds a native addon, and the release workflow's `npm pack` uses npm's bundled tar.
+Do not add workflows that extract packages through Lerna/`pacote` or build native addons while this override is in place.
+Remove the tar override once Lerna and `pacote` support tar 8 within the supported Node range.
 
 Run `npm run testDependencyOverrides` when changing these exceptions, in addition to the normal build/test checks.
 It exercises npm's workspace and package-metadata discovery, Nx's include/exclude, brace, extglob, and dot-path matching,
-tree-aware creation/deletion, release-branch tag selection, Lerna's fixed-version update and publication paths,
-`pacote` directory packing and tarball extraction, and `node-gyp` header download and extraction from a loopback server.
-The loopback server delays the final bytes of record-padded archives, so the tests also cover remote integrity failures and checksums that arrive after the tar end marker.
-They also check, both for `pacote` remote extraction and for `node-gyp install --tarball`, that corrupt gzip trailers are rejected without an external checksum,
-that archives with bytes after the gzip trailer extract, and that highly compressed padding after the tar end marker exceeds the decompression ratio limit.
-A `pacote` failure must also close a corrupt remote or registry response that the server never ends, and must not leave a cache temporary file for a corrupt registry or local tarball.
+tree-aware creation/deletion, release-branch tag selection, and Lerna's fixed-version update and publication paths.
 The Lerna fixture verifies linked dependency ranges and the lockfile update, publishes only its two non-private packages to an ephemeral loopback registry, and inspects the submitted tarballs.
 It does not publish to a real registry or modify this repository. The existing offline CI matrix runs it on all four supported Node runtimes.
 
