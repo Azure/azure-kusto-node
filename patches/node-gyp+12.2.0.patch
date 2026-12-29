@@ -1,5 +1,5 @@
 diff --git a/node_modules/node-gyp/lib/install.js b/node_modules/node-gyp/lib/install.js
-index 3580cdd..0442fec 100644
+index 3580cdd..55bfa5a 100644
 --- a/node_modules/node-gyp/lib/install.js
 +++ b/node_modules/node-gyp/lib/install.js
 @@ -1,12 +1,13 @@
@@ -56,17 +56,27 @@ index 3580cdd..0442fec 100644
            } catch (err) {
            // something went wrong downloading the tarball?
              if (err.code === 'ENOTFOUND') {
-@@ -407,5 +406,66 @@ class ShaSum extends Transform {
+@@ -407,5 +406,94 @@ class ShaSum extends Transform {
    }
  }
  
 +// tar 8 stops reading at the tar end marker without decoding the rest of its input, so it never
 +// checks the gzip trailer. Pass the archive through unchanged and, for gzip input, also decode it
-+// to the end so that a corrupt trailer fails the stream.
++// to the end so that a corrupt trailer fails the stream. Like tar, limit the decompression ratio,
++// and take more input only as fast as gunzip decodes it.
 +class GzipCheck extends Transform {
 +  #head = []
 +  #headLength = 0
 +  #gunzip = null
++  #ended = null
++  #compressed = 0
++  #decompressed = 0
++  #maxRatio
++
++  constructor (maxRatio = 1000) {
++    super()
++    this.#maxRatio = maxRatio
++  }
 +
 +  _transform (chunk, _, callback) {
 +    if (this.#head) {
@@ -78,13 +88,31 @@ index 3580cdd..0442fec 100644
 +      chunk = Buffer.concat(this.#head)
 +      this.#head = null
 +      if (chunk[0] === 0x1f && chunk[1] === 0x8b) {
-+        this.#gunzip = createGunzip()
-+        this.#gunzip.on('error', (err) => this.destroy(err))
-+        this.#gunzip.resume()
++        this.#startGunzip()
 +      }
 +    }
-+    this.#gunzip?.write(chunk)
-+    callback(null, chunk)
++    if (!this.#gunzip) {
++      return callback(null, chunk)
++    }
++    this.push(chunk)
++    this.#compressed += chunk.length
++    this.#gunzip.write(chunk, () => callback())
++  }
++
++  #startGunzip () {
++    const gunzip = this.#gunzip = createGunzip()
++    // Bytes after the gzip trailer, such as zero padding, can end gunzip before the input ends.
++    this.#ended = new Promise((resolve) => gunzip.once('end', resolve))
++    gunzip.on('error', (err) => this.destroy(err))
++    gunzip.on('data', (data) => {
++      this.#decompressed += data.length
++      const ratio = this.#decompressed / this.#compressed
++      if (ratio > this.#maxRatio) {
++        const err = new Error(`max decompression ratio exceeded: ${ratio.toFixed(2)} > ${this.#maxRatio}`)
++        err.code = 'TAR_ABORT'
++        this.destroy(err)
++      }
++    })
 +  }
 +
 +  _flush (callback) {
@@ -94,8 +122,8 @@ index 3580cdd..0442fec 100644
 +    if (!this.#gunzip) {
 +      return callback()
 +    }
-+    this.#gunzip.once('end', () => callback())
 +    this.#gunzip.end()
++    this.#ended.then(() => callback())
 +  }
 +
 +  _destroy (err, callback) {

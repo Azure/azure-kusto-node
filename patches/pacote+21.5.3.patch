@@ -1,5 +1,5 @@
 diff --git a/node_modules/pacote/lib/dir.js b/node_modules/pacote/lib/dir.js
-index 04846eb..e71bf66 100644
+index 04846eb..0047b68 100644
 --- a/node_modules/pacote/lib/dir.js
 +++ b/node_modules/pacote/lib/dir.js
 @@ -1,4 +1,5 @@
@@ -19,7 +19,7 @@ index 04846eb..e71bf66 100644
        .catch(er => stream.emit('error', er))
      return stream
 diff --git a/node_modules/pacote/lib/fetcher.js b/node_modules/pacote/lib/fetcher.js
-index 8324f46..42a312c 100644
+index 8324f46..649aeae 100644
 --- a/node_modules/pacote/lib/fetcher.js
 +++ b/node_modules/pacote/lib/fetcher.js
 @@ -5,6 +5,9 @@
@@ -32,17 +32,27 @@ index 8324f46..42a312c 100644
  const PackageJson = require('@npmcli/package-json')
  const cacache = require('cacache')
  const fsm = require('fs-minipass')
-@@ -24,6 +27,50 @@ const removeTrailingSlashes = require('./util/trailing-slashes.js')
+@@ -24,6 +27,78 @@ const removeTrailingSlashes = require('./util/trailing-slashes.js')
  const packageJsonPrepare = (p) => PackageJson.prepare(p).then(pkg => pkg.content)
  const packageJsonNormalize = (p) => PackageJson.normalize(p).then(pkg => pkg.content)
  
 +// tar 8 stops reading at the tar end marker without decoding the rest of its input, so it never
 +// checks the gzip trailer. Pass the archive through unchanged and, for gzip input, also decode it
-+// to the end so that a corrupt trailer fails the stream.
++// to the end so that a corrupt trailer fails the stream. Like tar, limit the decompression ratio,
++// and take more input only as fast as gunzip decodes it.
 +class GzipCheck extends Transform {
 +  #head = []
 +  #headLength = 0
 +  #gunzip = null
++  #ended = null
++  #compressed = 0
++  #decompressed = 0
++  #maxRatio
++
++  constructor (maxRatio = 1000) {
++    super()
++    this.#maxRatio = maxRatio
++  }
 +
 +  _transform (chunk, _, callback) {
 +    if (this.#head) {
@@ -54,13 +64,31 @@ index 8324f46..42a312c 100644
 +      chunk = Buffer.concat(this.#head)
 +      this.#head = null
 +      if (chunk[0] === 0x1f && chunk[1] === 0x8b) {
-+        this.#gunzip = createGunzip()
-+        this.#gunzip.on('error', er => this.destroy(er))
-+        this.#gunzip.resume()
++        this.#startGunzip()
 +      }
 +    }
-+    this.#gunzip?.write(chunk)
-+    callback(null, chunk)
++    if (!this.#gunzip) {
++      return callback(null, chunk)
++    }
++    this.push(chunk)
++    this.#compressed += chunk.length
++    this.#gunzip.write(chunk, () => callback())
++  }
++
++  #startGunzip () {
++    const gunzip = this.#gunzip = createGunzip()
++    // Bytes after the gzip trailer, such as zero padding, can end gunzip before the input ends.
++    this.#ended = new Promise(resolve => gunzip.once('end', resolve))
++    gunzip.on('error', er => this.destroy(er))
++    gunzip.on('data', data => {
++      this.#decompressed += data.length
++      const ratio = this.#decompressed / this.#compressed
++      if (ratio > this.#maxRatio) {
++        const er = new Error(`max decompression ratio exceeded: ${ratio.toFixed(2)} > ${this.#maxRatio}`)
++        er.code = 'TAR_ABORT'
++        this.destroy(er)
++      }
++    })
 +  }
 +
 +  _flush (callback) {
@@ -70,8 +98,8 @@ index 8324f46..42a312c 100644
 +    if (!this.#gunzip) {
 +      return callback()
 +    }
-+    this.#gunzip.once('end', () => callback())
 +    this.#gunzip.end()
++    this.#ended.then(() => callback())
 +  }
 +
 +  _destroy (er, callback) {
@@ -83,7 +111,7 @@ index 8324f46..42a312c 100644
  class FetcherBase {
    constructor (spec, opts) {
      if (!opts || typeof opts !== 'object') {
-@@ -382,27 +429,32 @@ class FetcherBase {
+@@ -382,27 +457,32 @@ class FetcherBase {
    }
  
    #extract (dest, tarball) {
@@ -111,7 +139,10 @@ index 8324f46..42a312c 100644
 +    const source = new Promise((resolve, reject) => {
 +      tarball.on('end', resolve)
 +      tarball.on('error', reject)
-+    })
+     })
+-
+-    tarball.pipe(extractor)
+-    return p
 +    const checked = new GzipCheck()
 +    tarball.on('error', er => checked.destroy(er))
 +    tarball.pipe(checked)
@@ -124,10 +155,7 @@ index 8324f46..42a312c 100644
 +      log.warn('tar', er.message)
 +      log.silly('tar', er)
 +      throw er
-     })
--
--    tarball.pipe(extractor)
--    return p
++    })
 +    return Promise.all([extracted, source, drained]).then(() => ({
 +      resolved: this.resolved,
 +      integrity: this.integrity && String(this.integrity),

@@ -30,6 +30,9 @@ const pacote = require("pacote");
 const Arborist = require("@npmcli/arborist");
 const execute = promisify(execFile);
 
+/** Zero padding after the tar end marker that deflates to more than tar's default 1000:1 decompression ratio limit. */
+const decompressionBomb = { padding: 16 * 1024 * 1024, level: 9 };
+
 test("Nx matches project and file globs with the overridden minimatch", () => {
     /** @type {import("nx/src/config/project-graph").ProjectGraph["nodes"]} */
     const projects = {
@@ -294,9 +297,22 @@ test("pacote verifies remote tarballs whose bytes arrive after the tar end marke
     await writeFile(path.join(source, "index.js"), "module.exports = 1;\n");
     const tarball = await recordPaddedTarGzip({ cwd: source, prefix: "package/" }, ["package.json", "index.js"]);
     const integrity = `sha512-${createHash("sha512").update(tarball).digest("base64")}`;
+    const bomb = await recordPaddedTarGzip(
+        { cwd: source, prefix: "package/" },
+        ["package.json", "index.js"],
+        decompressionBomb.padding,
+        decompressionBomb.level,
+    );
     const { baseUrl } = await serveWithDelayedTail(t, (requestPath) => {
         if (requestPath === "/corrupt.tgz") {
             return withCorruptGzipTrailer(tarball);
+        }
+        if (requestPath === "/padded.tgz") {
+            // Gunzip ignores bytes after the trailer and can end before the input does.
+            return Buffer.concat([tarball, Buffer.alloc(1024)]);
+        }
+        if (requestPath === "/bomb.tgz") {
+            return bomb;
         }
         return /^\/(valid|tampered)\.tgz$/.test(requestPath) ? tarball : undefined;
     });
@@ -316,6 +332,11 @@ test("pacote verifies remote tarballs whose bytes arrive after the tar end marke
     await assert.rejects(extractRemote("tampered", otherIntegrity), { code: "EINTEGRITY" });
     // Without an expected integrity, the gzip trailer is the only check that the archive is intact.
     await assert.rejects(extractRemote("corrupt"), { code: "Z_DATA_ERROR" });
+
+    await extractRemote("padded");
+    assert.equal(await readFile(path.join(fixture, "padded", "index.js"), "utf8"), "module.exports = 1;\n");
+    // tar stops at the end marker, so only the gzip check sees the highly compressed padding after it.
+    await assert.rejects(extractRemote("bomb"), /max decompression ratio exceeded/);
 });
 
 test("node-gyp downloads and extracts Node headers with the patched tar consumer", { timeout: 60_000 }, async (t) => {
@@ -359,8 +380,12 @@ test("node-gyp validates the gzip trailer of local header tarballs with the patc
     const headers = await nodeHeadersTarball(path.join(fixture, "headers", `node-v${version}`), 1024 * 1024);
     const validTarball = path.join(fixture, "valid.tar.gz");
     const corruptTarball = path.join(fixture, "corrupt.tar.gz");
+    const paddedTarball = path.join(fixture, "padded.tar.gz");
+    const bombTarball = path.join(fixture, "bomb.tar.gz");
     await writeFile(validTarball, headers);
     await writeFile(corruptTarball, withCorruptGzipTrailer(headers));
+    await writeFile(paddedTarball, Buffer.concat([headers, Buffer.alloc(1024)]));
+    await writeFile(bombTarball, await nodeHeadersTarball(path.join(fixture, "bomb", `node-v${version}`), decompressionBomb.padding, decompressionBomb.level));
     // Windows installs still download node.lib and its checksum.
     const nodeLib = Buffer.from("fixture node.lib\n");
     const libSum = createHash("sha256").update(nodeLib).digest("hex");
@@ -392,19 +417,30 @@ test("node-gyp validates the gzip trailer of local header tarballs with the patc
     const corruptDevDir = path.join(fixture, "corrupt-devdir");
     await assert.rejects(install(corruptTarball, corruptDevDir), (/** @type {{ stderr?: string }} */ error) => /incorrect data check/.test(error.stderr ?? ""));
     await assert.rejects(access(path.join(corruptDevDir, version, "include", "node", "node.h")), { code: "ENOENT" });
+
+    const paddedDevDir = path.join(fixture, "padded-devdir");
+    await install(paddedTarball, paddedDevDir);
+    assert.equal(await readFile(path.join(paddedDevDir, version, "include", "node", "node.h"), "utf8"), "// fixture header\n");
+
+    const bombDevDir = path.join(fixture, "bomb-devdir");
+    await assert.rejects(install(bombTarball, bombDevDir), (/** @type {{ stderr?: string }} */ error) =>
+        /max decompression ratio exceeded/.test(error.stderr ?? ""),
+    );
+    await assert.rejects(access(path.join(bombDevDir, version, "include", "node", "node.h")), { code: "ENOENT" });
 });
 
 /**
  * Write a minimal Node headers tree and return it as a record-padded gzip archive.
  * @param {string} headersRoot
  * @param {number} [extraPadding]
+ * @param {number} [level]
  */
-async function nodeHeadersTarball(headersRoot, extraPadding = 0) {
+async function nodeHeadersTarball(headersRoot, extraPadding = 0, level = 0) {
     await mkdir(path.join(headersRoot, "include", "node"), { recursive: true });
     await writeFile(path.join(headersRoot, "include", "node", "node.h"), "// fixture header\n");
     await writeFile(path.join(headersRoot, "common.gypi"), "{}\n");
     await writeFile(path.join(headersRoot, "README.md"), "Filtered out by node-gyp.\n");
-    return recordPaddedTarGzip({ cwd: path.dirname(headersRoot) }, [path.basename(headersRoot)], extraPadding);
+    return recordPaddedTarGzip({ cwd: path.dirname(headersRoot) }, [path.basename(headersRoot)], extraPadding, level);
 }
 
 /**
@@ -421,16 +457,17 @@ function withCorruptGzipTrailer(archive) {
 
 /**
  * Create a gzipped archive padded to 10 KiB records like GNU tar, so zero bytes follow the tar end marker.
- * Stored (level 0) deflate keeps that padding in the compressed bytes ahead of the gzip trailer.
+ * Stored (level 0, the default) deflate keeps that padding in the compressed bytes ahead of the gzip trailer.
  * @param {{ cwd: string, prefix?: string }} options
  * @param {string[]} files
  * @param {number} [extraPadding] additional zero bytes (rounded up to whole records) after the end marker
+ * @param {number} [level] deflate compression level
  */
-async function recordPaddedTarGzip(options, files, extraPadding = 0) {
+async function recordPaddedTarGzip(options, files, extraPadding = 0, level = 0) {
     const archive = Buffer.from(await new Response(createTar({ ...options, portable: true }, files)).arrayBuffer());
     const recordSize = 10_240;
     const padding = recordSize - (archive.length % recordSize) + Math.ceil(extraPadding / recordSize) * recordSize;
-    return gzipSync(Buffer.concat([archive, Buffer.alloc(padding)]), { level: 0 });
+    return gzipSync(Buffer.concat([archive, Buffer.alloc(padding)]), { level });
 }
 
 /**
