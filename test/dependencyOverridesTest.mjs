@@ -12,6 +12,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { promisify } from "node:util";
+import { gzipSync } from "node:zlib";
 
 const require = createRequire(import.meta.url);
 // Keep in-process Nx globbing on the fixture workspace instead of this repository's Nx daemon.
@@ -284,6 +285,32 @@ test("pacote packs directories and extracts tarballs with the patched tar consum
     await assert.rejects(pacote.extract(`file:${invalid}`, path.join(fixture, "invalid"), options), { code: "TAR_BAD_ARCHIVE" });
 });
 
+test("pacote verifies remote tarballs whose bytes arrive after the tar end marker", { timeout: 60_000 }, async (t) => {
+    const fixture = await mkdtemp(path.join(tmpdir(), "kusto-pacote-remote-"));
+    t.after(() => rm(fixture, { recursive: true, force: true }));
+    const source = path.join(fixture, "source");
+    await mkdir(source);
+    await writeJson(path.join(source, "package.json"), { name: "kusto-pacote-remote-fixture", version: "1.0.0" });
+    await writeFile(path.join(source, "index.js"), "module.exports = 1;\n");
+    const tarball = await recordPaddedTarGzip({ cwd: source, prefix: "package/" }, ["package.json", "index.js"]);
+    const integrity = `sha512-${createHash("sha512").update(tarball).digest("base64")}`;
+    const { baseUrl } = await serveWithDelayedTail(t, (requestPath) => (/^\/(valid|tampered)\.tgz$/.test(requestPath) ? tarball : undefined));
+    /** @param {string} name @param {string} expected */
+    const extractRemote = (name, expected) =>
+        pacote.extract(`${baseUrl}/${name}.tgz`, path.join(fixture, name), {
+            cache: path.join(fixture, `${name}-cache`),
+            integrity: expected,
+            noProxy: "127.0.0.1",
+        });
+
+    const extracted = await extractRemote("valid", integrity);
+    assert.equal(extracted.integrity, integrity);
+    assert.equal(await readFile(path.join(fixture, "valid", "index.js"), "utf8"), "module.exports = 1;\n");
+
+    const otherIntegrity = `sha512-${createHash("sha512").update("different content").digest("base64")}`;
+    await assert.rejects(extractRemote("tampered", otherIntegrity), { code: "EINTEGRITY" });
+});
+
 test("node-gyp downloads and extracts Node headers with the patched tar consumer", { timeout: 60_000 }, async (t) => {
     const fixture = await mkdtemp(path.join(tmpdir(), "kusto-node-gyp-tar-"));
     t.after(() => rm(fixture, { recursive: true, force: true }));
@@ -294,26 +321,66 @@ test("node-gyp downloads and extracts Node headers with the patched tar consumer
     await writeFile(path.join(headersRoot, "common.gypi"), "{}\n");
     await writeFile(path.join(headersRoot, "README.md"), "Filtered out by node-gyp.\n");
     const headersName = `node-v${version}-headers.tar.gz`;
-    const headers = Buffer.from(
-        await new Response(createTar({ cwd: path.join(fixture, "headers"), gzip: true, portable: true }, [`node-v${version}`])).arrayBuffer(),
-    );
+    const headers = await recordPaddedTarGzip({ cwd: path.join(fixture, "headers") }, [`node-v${version}`]);
     const nodeLib = Buffer.from("fixture node.lib\n");
     const sha256 = (/** @type {Buffer} */ data) => createHash("sha256").update(data).digest("hex");
     const shasums = [`${sha256(headers)}  ${headersName}`, ...["x86", "x64", "arm64"].map((arch) => `${sha256(nodeLib)}  win-${arch}/node.lib`)].join("\n");
+    const { baseUrl, requests } = await serveWithDelayedTail(t, (requestPath) => {
+        if (requestPath === `/v${version}/${headersName}`) {
+            return headers;
+        }
+        if (requestPath === `/v${version}/SHASUMS256.txt`) {
+            return Buffer.from(`${shasums}\n`);
+        }
+        return /^\/v[\d.]+\/win-(x86|x64|arm64)\/node\.lib$/.test(requestPath) ? nodeLib : undefined;
+    });
+
+    const devDir = path.join(fixture, "devdir");
+    await execute(
+        process.execPath,
+        [require.resolve("node-gyp/bin/node-gyp.js"), "install", `--target=${version}`, `--dist-url=${baseUrl}`, `--devdir=${devDir}`],
+        { cwd: fixture, env: { ...fixtureEnvironment(fixture), NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" }, timeout: 45_000 },
+    );
+    assert(requests.includes(`/v${version}/${headersName}`));
+    const installed = path.join(devDir, version);
+    assert.equal(await readFile(path.join(installed, "include", "node", "node.h"), "utf8"), "// fixture header\n");
+    assert.equal(await readFile(path.join(installed, "common.gypi"), "utf8"), "{}\n");
+    await assert.rejects(access(path.join(installed, "README.md")), { code: "ENOENT" });
+});
+
+/**
+ * Create a gzipped archive padded to 10 KiB records like GNU tar, so zero bytes follow the tar end marker.
+ * Stored (level 0) deflate keeps that padding in the compressed bytes ahead of the gzip trailer.
+ * @param {{ cwd: string, prefix?: string }} options
+ * @param {string[]} files
+ */
+async function recordPaddedTarGzip(options, files) {
+    const archive = Buffer.from(await new Response(createTar({ ...options, portable: true }, files)).arrayBuffer());
+    const recordSize = 10_240;
+    return gzipSync(Buffer.concat([archive, Buffer.alloc(recordSize - (archive.length % recordSize))]), { level: 0 });
+}
+
+/**
+ * Serve loopback responses whose final bytes (the gzip trailer for archives) arrive after a delay,
+ * so tar reaches the archive end marker while the response is still open.
+ * @param {import("node:test").TestContext} t
+ * @param {(requestPath: string) => Buffer | undefined} route
+ */
+async function serveWithDelayedTail(t, route) {
     /** @type {string[]} */
     const requests = [];
     const server = createServer((request, response) => {
         const requestPath = request.url ?? "";
         requests.push(requestPath);
-        if (requestPath === `/v${version}/${headersName}`) {
-            response.writeHead(200).end(headers);
-        } else if (requestPath === `/v${version}/SHASUMS256.txt`) {
-            response.writeHead(200).end(`${shasums}\n`);
-        } else if (/^\/v[\d.]+\/win-(x86|x64|arm64)\/node\.lib$/.test(requestPath)) {
-            response.writeHead(200).end(nodeLib);
-        } else {
+        const body = route(requestPath);
+        if (!body) {
             response.writeHead(404).end();
+            return;
         }
+        const split = Math.max(body.length - 8, 0);
+        response.writeHead(200, { "content-length": body.length });
+        response.write(body.subarray(0, split));
+        setTimeout(() => response.end(body.subarray(split)), 300);
     });
     server.listen(0, "127.0.0.1");
     await once(server, "listening");
@@ -323,19 +390,8 @@ test("node-gyp downloads and extracts Node headers with the patched tar consumer
     });
     const address = server.address();
     assert(address && typeof address !== "string");
-
-    const devDir = path.join(fixture, "devdir");
-    await execute(
-        process.execPath,
-        [require.resolve("node-gyp/bin/node-gyp.js"), "install", `--target=${version}`, `--dist-url=http://127.0.0.1:${address.port}`, `--devdir=${devDir}`],
-        { cwd: fixture, env: { ...fixtureEnvironment(fixture), NO_PROXY: "127.0.0.1", no_proxy: "127.0.0.1" }, timeout: 45_000 },
-    );
-    assert(requests.includes(`/v${version}/${headersName}`));
-    const installed = path.join(devDir, version);
-    assert.equal(await readFile(path.join(installed, "include", "node", "node.h"), "utf8"), "// fixture header\n");
-    assert.equal(await readFile(path.join(installed, "common.gypi"), "utf8"), "{}\n");
-    await assert.rejects(access(path.join(installed, "README.md")), { code: "ENOENT" });
-});
+    return { baseUrl: `http://127.0.0.1:${address.port}`, requests };
+}
 
 /** @param {string} directory */
 function fixtureEnvironment(directory) {

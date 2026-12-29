@@ -1,5 +1,5 @@
 diff --git a/node_modules/pacote/lib/dir.js b/node_modules/pacote/lib/dir.js
-index 04846eb..0047b68 100644
+index 04846eb..e71bf66 100644
 --- a/node_modules/pacote/lib/dir.js
 +++ b/node_modules/pacote/lib/dir.js
 @@ -1,4 +1,5 @@
@@ -19,40 +19,49 @@ index 04846eb..0047b68 100644
        .catch(er => stream.emit('error', er))
      return stream
 diff --git a/node_modules/pacote/lib/fetcher.js b/node_modules/pacote/lib/fetcher.js
-index 8324f46..e3ce8b1 100644
+index 8324f46..c2a62e2 100644
 --- a/node_modules/pacote/lib/fetcher.js
 +++ b/node_modules/pacote/lib/fetcher.js
-@@ -382,27 +382,22 @@ class FetcherBase {
+@@ -382,27 +382,24 @@ class FetcherBase {
    }
  
    #extract (dest, tarball) {
 -    const extractor = tar.x(this.#tarxOptions({ cwd: dest }))
 -    const p = new Promise((resolve, reject) => {
 -      extractor.on('end', () => {
-+    // tar 8 reads the archive from `input` and returns a promise instead of a writable stream.
-+    return new Promise((resolve, reject) => {
-+      tarball.on('error', er => reject(er))
-+
-+      tar.x({ ...this.#tarxOptions({ cwd: dest }), input: tarball }).then(() => {
-         resolve({
-           resolved: this.resolved,
-           integrity: this.integrity && String(this.integrity),
-           from: this.from,
-         })
+-        resolve({
+-          resolved: this.resolved,
+-          integrity: this.integrity && String(this.integrity),
+-          from: this.from,
+-        })
 -      })
 -
 -      extractor.on('error', er => {
-+      }, er => {
++    // tar 8 reads the archive from `input` and returns a promise instead of a writable stream.
++    // It can settle at the tar end marker before the fetched stream ends, so drain the rest of
++    // the integrity-checked stream and wait for it before resolving.
++    const drained = new Promise((resolve, reject) => {
++      tarball.on('end', resolve)
++      tarball.on('error', reject)
++    })
++    const extracted = tar.x({ ...this.#tarxOptions({ cwd: dest }), input: tarball })
++      .then(() => tarball.resume(), er => {
          log.warn('tar', er.message)
          log.silly('tar', er)
-         reject(er)
+-        reject(er)
++        throw er
        })
 -
 -      tarball.on('error', er => reject(er))
-     })
+-    })
 -
 -    tarball.pipe(extractor)
 -    return p
++    return Promise.all([extracted, drained]).then(() => ({
++      resolved: this.resolved,
++      integrity: this.integrity && String(this.integrity),
++      from: this.from,
++    }))
    }
  
    // always ensure that entries are at least as permissive as our configured
