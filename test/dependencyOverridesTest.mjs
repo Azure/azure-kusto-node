@@ -303,11 +303,17 @@ test("pacote verifies remote tarballs whose bytes arrive after the tar end marke
         decompressionBomb.padding,
         decompressionBomb.level,
     );
+    const registryName = "kusto-pacote-registry-fixture";
+    const registryTarball = `/${registryName}/-/${registryName}-1.0.0.tgz`;
     const { baseUrl, requests, closed } = await serveWithDelayedTail(
         t,
         (requestPath) => {
-            if (requestPath === "/corrupt.tgz" || requestPath === "/stalled.tgz") {
+            if (requestPath === "/corrupt.tgz" || requestPath === "/stalled.tgz" || requestPath === registryTarball) {
                 return withCorruptGzipTrailer(tarball);
+            }
+            if (requestPath === `/${registryName}`) {
+                const versions = { "1.0.0": { name: registryName, version: "1.0.0", dist: { tarball: `${baseUrl}${registryTarball}` } } };
+                return Buffer.from(JSON.stringify({ name: registryName, "dist-tags": { latest: "1.0.0" }, versions }));
             }
             if (requestPath === "/padded.tgz") {
                 // Gunzip ignores bytes after the trailer and can end before the input does.
@@ -318,7 +324,7 @@ test("pacote verifies remote tarballs whose bytes arrive after the tar end marke
             }
             return /^\/(valid|tampered)\.tgz$/.test(requestPath) ? tarball : undefined;
         },
-        ["/stalled.tgz"],
+        ["/stalled.tgz", registryTarball],
     );
     /** @param {string} name @param {string} [expected] */
     const extractRemote = (name, expected) =>
@@ -345,10 +351,20 @@ test("pacote verifies remote tarballs whose bytes arrive after the tar end marke
     // A failed check cancels the request, even if the server never ends the response.
     await assert.rejects(extractRemote("stalled"), { code: "Z_DATA_ERROR" });
     const stalledRequests = requests.filter((requestPath) => requestPath === "/stalled.tgz");
-    for (let attempt = 0; closed.length < stalledRequests.length && attempt < 100; attempt++) {
-        await new Promise((resolve) => setTimeout(resolve, 20));
-    }
+    await eventually(() => closed.length === stalledRequests.length);
     assert.deepEqual(closed, stalledRequests);
+
+    // pacote also writes registry tarballs to its cache, so cancelling the request must fail that write too.
+    const registryCache = path.join(fixture, "registry-cache");
+    await assert.rejects(
+        pacote.extract(`${registryName}@1.0.0`, path.join(fixture, "registry"), { registry: `${baseUrl}/`, cache: registryCache, noProxy: "127.0.0.1" }),
+        { code: "Z_DATA_ERROR" },
+    );
+    const registryRequests = requests.filter((requestPath) => requestPath === registryTarball);
+    await eventually(() => closed.length === stalledRequests.length + registryRequests.length);
+    assert.deepEqual(closed.slice(stalledRequests.length), registryRequests);
+    await eventually(async () => (await cacheTemporaryFiles(registryCache)).length === 0);
+    assert.deepEqual(await cacheTemporaryFiles(registryCache), []);
 
     // A local source keeps draining into the cache after a failed check, so the cache write
     // completes and leaves no temporary file.
@@ -356,12 +372,24 @@ test("pacote verifies remote tarballs whose bytes arrive after the tar end marke
     await writeFile(corruptFile, withCorruptGzipTrailer(tarball));
     const fileCache = path.join(fixture, "file-cache");
     await assert.rejects(pacote.extract(`file:${corruptFile}`, path.join(fixture, "file"), { cache: fileCache }), { code: "Z_DATA_ERROR" });
-    const cacheTemporaryFiles = () => readdir(path.join(fileCache, "tmp")).catch(() => []);
-    for (let attempt = 0; (await cacheTemporaryFiles()).length && attempt < 100; attempt++) {
+    await eventually(async () => (await cacheTemporaryFiles(fileCache)).length === 0);
+    assert.deepEqual(await cacheTemporaryFiles(fileCache), []);
+});
+
+/** @param {string} cache */
+async function cacheTemporaryFiles(cache) {
+    return readdir(path.join(cache, "tmp")).catch(() => []);
+}
+
+/**
+ * Wait up to two seconds for `done` to return true.
+ * @param {() => boolean | Promise<boolean>} done
+ */
+async function eventually(done) {
+    for (let attempt = 0; !(await done()) && attempt < 100; attempt++) {
         await new Promise((resolve) => setTimeout(resolve, 20));
     }
-    assert.deepEqual(await cacheTemporaryFiles(), []);
-});
+}
 
 test("node-gyp downloads and extracts Node headers with the patched tar consumer", { timeout: 60_000 }, async (t) => {
     const fixture = await mkdtemp(path.join(tmpdir(), "kusto-node-gyp-tar-"));
@@ -497,7 +525,7 @@ async function recordPaddedTarGzip(options, files, extraPadding = 0, level = 0) 
 /**
  * Serve loopback responses whose final bytes (the gzip trailer for archives) arrive after a delay,
  * so tar reaches the archive end marker while the response is still open.
- * Paths listed in `stalled` send their whole body as a chunked response that never ends;
+ * Paths listed in `stalled` send their whole body as an uncacheable chunked response that never ends;
  * `closed` lists the paths of those responses that the client closed.
  * @param {import("node:test").TestContext} t
  * @param {(requestPath: string) => Buffer | undefined} route
@@ -518,7 +546,8 @@ async function serveWithDelayedTail(t, route, stalled = []) {
         }
         if (stalled.includes(requestPath)) {
             response.once("close", () => closed.push(requestPath));
-            response.writeHead(200);
+            // Keep make-fetch-happen's HTTP cache out of the way, leaving only pacote's own cache write.
+            response.writeHead(200, { "cache-control": "no-store" });
             response.write(body);
             return;
         }

@@ -19,7 +19,7 @@ index 04846eb..0047b68 100644
        .catch(er => stream.emit('error', er))
      return stream
 diff --git a/node_modules/pacote/lib/fetcher.js b/node_modules/pacote/lib/fetcher.js
-index 8324f46..5b3085a 100644
+index 8324f46..bda3c56 100644
 --- a/node_modules/pacote/lib/fetcher.js
 +++ b/node_modules/pacote/lib/fetcher.js
 @@ -5,6 +5,9 @@
@@ -111,7 +111,37 @@ index 8324f46..5b3085a 100644
  class FetcherBase {
    constructor (spec, opts) {
      if (!opts || typeof opts !== 'object') {
-@@ -319,9 +394,12 @@ class FetcherBase {
+@@ -229,14 +304,27 @@ class FetcherBase {
+     const middleStream = new Minipass()
+     stream.on('error', err => middleStream.emit('error', err))
+     stream.pipe(middleStream, { end: false })
++    // Hash the content for cacache here, so that cancelling a remote source can fail the cache
++    // write. cacache then removes its temporary file instead of waiting for the rest.
++    const hashStream = ssri.integrityStream(this.opts)
++    // cacache gets these errors through its integrityEmitter.
++    hashStream.on('error', () => {})
+     const cstream = cacache.put.stream(
+       this.opts.cache,
+       `pacote:tarball:${this.from}`,
+-      this.opts
++      { ...this.opts, integrityEmitter: hashStream }
+     )
+     cstream.on('integrity', i => this.integrity = i)
+     cstream.on('error', err => stream.emit('error', err))
+-    stream.pipe(cstream)
++    stream.pipe(hashStream).pipe(cstream)
++    const cancel = stream[_.cancelTarball]
++    if (cancel) {
++      stream[_.cancelTarball] = () => {
++        cancel()
++        hashStream.emit('error', new Error('tarball request cancelled'))
++        hashStream.end()
++      }
++    }
+ 
+     // eslint-disable-next-line promise/catch-or-return
+     cstream.promise().catch(() => {}).then(() => middleStream.end())
+@@ -319,9 +407,12 @@ class FetcherBase {
            this.spec
          }. Extracting by manifest.`)
        }
@@ -126,7 +156,7 @@ index 8324f46..5b3085a 100644
            // Most likely data integrity.  A cache ENOENT error is unlikely
            // here, since we're definitely not reading from the cache, but it
            // IS possible that the fetch subsystem accessed the cache, and the
-@@ -333,7 +411,8 @@ class FetcherBase {
+@@ -333,7 +424,8 @@ class FetcherBase {
                return this.cleanupCached().then(() => tryAgain(streamErr))
              }
              throw streamErr
@@ -136,7 +166,7 @@ index 8324f46..5b3085a 100644
      }
  
      return fromCache ? fromCache.catch(fromResolved) : fromResolved()
-@@ -382,27 +461,38 @@ class FetcherBase {
+@@ -382,27 +474,38 @@ class FetcherBase {
    }
  
    #extract (dest, tarball) {
