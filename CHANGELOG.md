@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Authenticate against the cluster's own cloud. The application key, application certificate, username/password, device code and interactive token providers now use the login endpoint from the cluster's authentication metadata as the Microsoft Entra authority host, instead of the public cloud default, matching the .NET, Python and Java SDKs. A login endpoint that is not an HTTPS origin is rejected.
+
 ### Security
 
 - Remediate Dependabot alerts in development tooling dependencies (not shipped with the SDKs): override `tar` to 8.0.2 and `minimatch` 10/11 to 11.0.10.

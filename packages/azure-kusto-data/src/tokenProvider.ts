@@ -116,8 +116,9 @@ export abstract class CloudSettingsTokenProvider extends TokenProviderBase {
                 }
                 this.scopes = [resourceUri + "/.default"];
                 this.additionalCloudSettingsInit();
-                this.initClient();
             }
+            // Outside the cloud info block so that a failed client init is retried (and fails again) on the next call.
+            this.initClient();
             this.initialized = true;
         }
 
@@ -177,6 +178,27 @@ export abstract class AzureIdentityProvider extends CloudSettingsTokenProvider {
         return base;
     }
 
+    /**
+     * Returns the cluster's cloud login endpoint as the authority host for credentials that send secrets to Entra ID,
+     * so that sovereign cloud credentials are not sent to the public cloud authority.
+     */
+    protected getAuthorityHost(): string {
+        const invalidEndpointError = () =>
+            new Error(
+                `Invalid login endpoint in the cloud info for cluster '${this.kustoUri}': expected an HTTPS origin without credentials, path, query or fragment`,
+            );
+        let url: URL;
+        try {
+            url = new URL(this.cloudInfo.LoginEndpoint);
+        } catch {
+            throw invalidEndpointError();
+        }
+        if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+            throw invalidEndpointError();
+        }
+        return url.origin;
+    }
+
     abstract getCredential(): TokenCredential;
 }
 
@@ -216,6 +238,7 @@ export class UserPromptProvider extends AzureIdentityProvider {
     getCredential(): TokenCredential {
         return new InteractiveBrowserCredential({
             ...this.interactiveCredentialOptions,
+            authorityHost: this.interactiveCredentialOptions?.authorityHost ?? this.getAuthorityHost(),
             tenantId: this.authorityId,
             clientId: this.interactiveCredentialOptions?.clientId ?? this.cloudInfo.KustoClientAppId,
             redirectUri: this.interactiveCredentialOptions?.redirectUri ?? `http://localhost:${this.getRandomPortInRange()}/`,
@@ -284,7 +307,9 @@ export class UserPassTokenProvider extends AzureIdentityProvider {
     }
 
     getCredential(): TokenCredential {
-        return new UsernamePasswordCredential(this.authorityId!, this.cloudInfo.KustoClientAppId, this.userName, this.password);
+        return new UsernamePasswordCredential(this.authorityId!, this.cloudInfo.KustoClientAppId, this.userName, this.password, {
+            authorityHost: this.getAuthorityHost(),
+        });
     }
 
     context(): Record<string, any> {
@@ -311,6 +336,7 @@ export class DeviceLoginTokenProvider extends AzureIdentityProvider {
 
     getCredential(): TokenCredential {
         return new DeviceCodeCredential({
+            authorityHost: this.getAuthorityHost(),
             tenantId: this.authorityId,
             clientId: this.cloudInfo.KustoClientAppId,
             userPromptCallback: this.deviceCodeCallback,
@@ -336,6 +362,10 @@ export class ApplicationCertificateTokenProvider extends AzureIdentityProvider {
     }
 
     getCredential(): TokenCredential {
+        const options: ClientCertificateCredentialOptions = {
+            authorityHost: this.getAuthorityHost(),
+            sendCertificateChain: this.sendX5c,
+        };
         if (this.certPrivateKey) {
             return new ClientCertificateCredential(
                 this.authorityId!,
@@ -343,15 +373,11 @@ export class ApplicationCertificateTokenProvider extends AzureIdentityProvider {
                 {
                     certificate: this.certPrivateKey,
                 } as ClientCertificatePEMCertificate,
-                {
-                    sendCertificateChain: this.sendX5c,
-                } as ClientCertificateCredentialOptions,
+                options,
             );
         }
 
-        return new ClientCertificateCredential(this.authorityId!, this.appClientId!, this.certPath!, {
-            sendCertificateChain: this.sendX5c,
-        } as ClientCertificateCredentialOptions);
+        return new ClientCertificateCredential(this.authorityId!, this.appClientId!, this.certPath!, options);
     }
 
     context(): Record<string, any> {
@@ -382,6 +408,7 @@ export class ApplicationKeyTokenProvider extends AzureIdentityProvider {
             this.authorityId!, // The tenant ID in Azure Active Directory
             this.appClientId, // The app registration client Id in the AAD tenant
             this.appKey, // The app registration secret for the registered application
+            { authorityHost: this.getAuthorityHost() },
         );
     }
 
