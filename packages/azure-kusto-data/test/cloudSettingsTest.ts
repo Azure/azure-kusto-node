@@ -32,29 +32,6 @@ describe("CloudSettings.getAuthMetadataEndpointFromClusterUri", () => {
     });
 });
 
-describe("CloudSettings.defaultCloudInfo", () => {
-    it("uses AZURE_AUTHORITY_HOST as the default login endpoint when AadAuthorityUri isn't set", () => {
-        const saved = { AadAuthorityUri: process.env.AadAuthorityUri, AZURE_AUTHORITY_HOST: process.env.AZURE_AUTHORITY_HOST };
-        const createCloudSettings = () => new (CloudSettings.constructor as new () => typeof CloudSettings)();
-        try {
-            delete process.env.AadAuthorityUri;
-            process.env.AZURE_AUTHORITY_HOST = "https://login.microsoftonline.us";
-            assert.strictEqual(createCloudSettings().defaultCloudInfo.LoginEndpoint, "https://login.microsoftonline.us");
-
-            process.env.AadAuthorityUri = "https://login.partner.microsoftonline.cn";
-            assert.strictEqual(createCloudSettings().defaultCloudInfo.LoginEndpoint, "https://login.partner.microsoftonline.cn");
-        } finally {
-            for (const [name, value] of Object.entries(saved)) {
-                if (value === undefined) {
-                    delete process.env[name];
-                } else {
-                    process.env[name] = value;
-                }
-            }
-        }
-    });
-});
-
 describe("CloudSettings Host-based Caching", () => {
     beforeEach(() => {
         // Clear the cache before each test

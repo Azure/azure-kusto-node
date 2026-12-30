@@ -15,7 +15,8 @@ import {
     InteractiveBrowserCredential,
 } from "@azure/identity";
 import { TokenCredential } from "@azure/core-auth";
-import { CloudInfo, CloudSettings } from "./cloudSettings.js";
+import { isNodeLike } from "@azure/core-util";
+import { CloudInfo, CloudSettings, PUBLIC_CLOUD_LOGIN_ENDPOINT } from "./cloudSettings.js";
 import { default as endpointsData } from "./wellKnownKustoEndpoints.js";
 
 export declare type TokenResponse = {
@@ -188,13 +189,14 @@ export abstract class AzureIdentityProvider extends CloudSettingsTokenProvider {
      * only the well-known Microsoft Entra ID login endpoints are accepted.
      */
     protected getAuthorityHost(): string {
+        const [loginEndpoint, source] = this.getLoginEndpoint();
         const invalidEndpointError = () =>
             new Error(
-                `Invalid login endpoint in the cloud info for cluster '${this.kustoUri}': expected an HTTPS origin without credentials, path, query or fragment`,
+                `Invalid login endpoint in ${source} for cluster '${this.kustoUri}': expected an HTTPS origin without credentials, path, query or fragment`,
             );
         let url: URL;
         try {
-            url = new URL(this.cloudInfo.LoginEndpoint);
+            url = new URL(loginEndpoint);
         } catch {
             throw invalidEndpointError();
         }
@@ -204,10 +206,23 @@ export abstract class AzureIdentityProvider extends CloudSettingsTokenProvider {
         const authorityHost = url.origin;
         if ((this.authorityId?.toLowerCase() === "adfs" || this.isInstanceDiscoveryDisabled()) && !wellKnownLoginEndpoints.has(authorityHost)) {
             throw new Error(
-                `Login endpoint '${authorityHost}' in the cloud info for cluster '${this.kustoUri}' is not a well-known Microsoft Entra ID login endpoint, so it can't be used when authority validation is disabled (ADFS tenant or disableInstanceDiscovery)`,
+                `Login endpoint '${authorityHost}' in ${source} for cluster '${this.kustoUri}' is not a well-known Microsoft Entra ID login endpoint, so it can't be used when authority validation is disabled (ADFS tenant or disableInstanceDiscovery)`,
             );
         }
         return authorityHost;
+    }
+
+    /**
+     * Without authentication metadata from the cluster or an AadAuthorityUri, the default cloud info only knows the public cloud,
+     * so AZURE_AUTHORITY_HOST is honored like @azure/identity does, read when the credential is created.
+     * It only selects the credential's authority, not which endpoints are trusted.
+     */
+    private getLoginEndpoint(): [loginEndpoint: string, source: string] {
+        const environmentAuthorityHost = isNodeLike ? process.env.AZURE_AUTHORITY_HOST : undefined;
+        if (environmentAuthorityHost && this.cloudInfo === CloudSettings.defaultCloudInfo && this.cloudInfo.LoginEndpoint === PUBLIC_CLOUD_LOGIN_ENDPOINT) {
+            return [environmentAuthorityHost, "AZURE_AUTHORITY_HOST"];
+        }
+        return [this.cloudInfo.LoginEndpoint, "the cloud info"];
     }
 
     protected isInstanceDiscoveryDisabled(): boolean {

@@ -138,6 +138,33 @@ describe("Sovereign cloud authority", () => {
             await assert.rejects(() => provider.acquireToken(), TypeError);
         }
     });
+
+    it("uses AZURE_AUTHORITY_HOST, read when the credential is created, for clusters without metadata", async () => {
+        const savedDefaultCloudInfo = CloudSettings.defaultCloudInfo;
+        const savedAuthorityHost = process.env.AZURE_AUTHORITY_HOST;
+        // The default cloud info as created without AadAuthorityUri, before AZURE_AUTHORITY_HOST is set.
+        CloudSettings.defaultCloudInfo = { ...savedDefaultCloudInfo, LoginEndpoint: "https://login.microsoftonline.com" };
+        process.env.AZURE_AUTHORITY_HOST = "https://login.microsoftonline.us/";
+        try {
+            const noMetadataUri = "https://nometadata.kusto.windows.net";
+            const withMetadataUri = "https://withmetadata.kusto.windows.net";
+            CloudSettings.writeToCache(noMetadataUri);
+            writeCloudInfo(withMetadataUri, "https://login.microsoftonline.com");
+
+            const noMetadataToken = await new ApplicationKeyTokenProvider(noMetadataUri, "app", "key", "tenant").acquireToken();
+            const withMetadataToken = await new ApplicationKeyTokenProvider(withMetadataUri, "app", "key", "tenant").acquireToken();
+
+            assert.strictEqual(noMetadataToken.accessToken, "authorityHost=https://login.microsoftonline.us");
+            assert.strictEqual(withMetadataToken.accessToken, "authorityHost=https://login.microsoftonline.com");
+        } finally {
+            CloudSettings.defaultCloudInfo = savedDefaultCloudInfo;
+            if (savedAuthorityHost === undefined) {
+                delete process.env.AZURE_AUTHORITY_HOST;
+            } else {
+                process.env.AZURE_AUTHORITY_HOST = savedAuthorityHost;
+            }
+        }
+    });
 });
 
 describe("CloudInfo", () => {

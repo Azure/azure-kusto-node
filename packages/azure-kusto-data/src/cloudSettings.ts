@@ -14,13 +14,15 @@ export type CloudInfo = {
 
 const AXIOS_ERR_NETWORK = axios?.AxiosError?.ERR_NETWORK ?? "ERR_NETWORK";
 
+export const PUBLIC_CLOUD_LOGIN_ENDPOINT = "https://login.microsoftonline.com";
+
 /**
  * This class holds data for all cloud instances, and returns the specific data instance by parsing the dns suffix from a URL
  */
 class CloudSettings {
     METADATA_ENDPOINT = "/v1/rest/auth/metadata";
     defaultCloudInfo: CloudInfo = {
-        LoginEndpoint: (isNodeLike ? process?.env?.AadAuthorityUri || process?.env?.AZURE_AUTHORITY_HOST : undefined) || "https://login.microsoftonline.com",
+        LoginEndpoint: (isNodeLike ? process?.env?.AadAuthorityUri : undefined) || PUBLIC_CLOUD_LOGIN_ENDPOINT,
         LoginMfaRequired: false,
         KustoClientAppId: "db662dc1-0cfe-4e1c-a843-19a68e65be58",
         KustoClientRedirectUri: "https://microsoft/kustoclient",
