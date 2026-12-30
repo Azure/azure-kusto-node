@@ -14,15 +14,16 @@ export type CloudInfo = {
 
 const AXIOS_ERR_NETWORK = axios?.AxiosError?.ERR_NETWORK ?? "ERR_NETWORK";
 
-export const PUBLIC_CLOUD_LOGIN_ENDPOINT = "https://login.microsoftonline.com";
+const PUBLIC_CLOUD_LOGIN_ENDPOINT = "https://login.microsoftonline.com";
 
 /**
  * This class holds data for all cloud instances, and returns the specific data instance by parsing the dns suffix from a URL
  */
 class CloudSettings {
     METADATA_ENDPOINT = "/v1/rest/auth/metadata";
+    private readonly aadAuthorityUri = isNodeLike ? process?.env?.AadAuthorityUri : undefined;
     defaultCloudInfo: CloudInfo = {
-        LoginEndpoint: (isNodeLike ? process?.env?.AadAuthorityUri : undefined) || PUBLIC_CLOUD_LOGIN_ENDPOINT,
+        LoginEndpoint: this.aadAuthorityUri || PUBLIC_CLOUD_LOGIN_ENDPOINT,
         LoginMfaRequired: false,
         KustoClientAppId: "db662dc1-0cfe-4e1c-a843-19a68e65be58",
         KustoClientRedirectUri: "https://microsoft/kustoclient",
@@ -93,6 +94,14 @@ class CloudSettings {
 
     static getAuthorityUri(cloudInfo: CloudInfo, authorityId?: string): string {
         return cloudInfo.LoginEndpoint + "/" + (authorityId || "organizations");
+    }
+
+    /**
+     * Whether the cloud info is the built-in public cloud default, which is used when the cluster provides no authentication metadata
+     * and AadAuthorityUri isn't set.
+     */
+    isPublicCloudFallback(cloudInfo: CloudInfo): boolean {
+        return cloudInfo === this.defaultCloudInfo && !this.aadAuthorityUri && cloudInfo.LoginEndpoint === PUBLIC_CLOUD_LOGIN_ENDPOINT;
     }
 }
 

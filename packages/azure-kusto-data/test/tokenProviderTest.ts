@@ -139,11 +139,9 @@ describe("Sovereign cloud authority", () => {
         }
     });
 
-    it("uses AZURE_AUTHORITY_HOST, read when the credential is created, for clusters without metadata", async () => {
-        const savedDefaultCloudInfo = CloudSettings.defaultCloudInfo;
+    // The default cloud info falls back to AZURE_AUTHORITY_HOST only when AadAuthorityUri wasn't set when the SDK was imported.
+    (process.env.AadAuthorityUri ? it.skip : it)("uses AZURE_AUTHORITY_HOST, read when the credential is created, for clusters without metadata", async () => {
         const savedAuthorityHost = process.env.AZURE_AUTHORITY_HOST;
-        // The default cloud info as created without AadAuthorityUri, before AZURE_AUTHORITY_HOST is set.
-        CloudSettings.defaultCloudInfo = { ...savedDefaultCloudInfo, LoginEndpoint: "https://login.microsoftonline.com" };
         process.env.AZURE_AUTHORITY_HOST = "https://login.microsoftonline.us/";
         try {
             const noMetadataUri = "https://nometadata.kusto.windows.net";
@@ -157,7 +155,6 @@ describe("Sovereign cloud authority", () => {
             assert.strictEqual(noMetadataToken.accessToken, "authorityHost=https://login.microsoftonline.us");
             assert.strictEqual(withMetadataToken.accessToken, "authorityHost=https://login.microsoftonline.com");
         } finally {
-            CloudSettings.defaultCloudInfo = savedDefaultCloudInfo;
             if (savedAuthorityHost === undefined) {
                 delete process.env.AZURE_AUTHORITY_HOST;
             } else {
