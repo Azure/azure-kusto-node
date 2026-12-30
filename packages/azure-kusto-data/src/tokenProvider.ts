@@ -16,6 +16,7 @@ import {
 } from "@azure/identity";
 import { TokenCredential } from "@azure/core-auth";
 import { CloudInfo, CloudSettings } from "./cloudSettings.js";
+import { default as endpointsData } from "./wellKnownKustoEndpoints.js";
 
 export declare type TokenResponse = {
     tokenType: string;
@@ -28,6 +29,8 @@ export interface TokenType {
 }
 
 const BEARER_TYPE = "Bearer";
+
+const wellKnownLoginEndpoints = new Set(Object.keys(endpointsData.AllowedEndpointsByLogin));
 
 /**
  * This base class abstracts token acquisition for all implementations.
@@ -110,14 +113,14 @@ export abstract class CloudSettingsTokenProvider extends TokenProviderBase {
         if (!this.initialized) {
             if (this.cloudInfo == null) {
                 this.cloudInfo = await CloudSettings.getCloudInfoForCluster(this.kustoUri);
-                let resourceUri = this.cloudInfo.KustoServiceResourceId;
-                if (this.cloudInfo.LoginMfaRequired) {
-                    resourceUri = resourceUri.replace(".kusto.", ".kustomfa.");
-                }
-                this.scopes = [resourceUri + "/.default"];
-                this.additionalCloudSettingsInit();
             }
-            // Outside the cloud info block so that a failed client init is retried (and fails again) on the next call.
+            // Rerun the rest of the initialization on every call until it succeeds, so a failed attempt can't leave the provider partially initialized.
+            let resourceUri = this.cloudInfo.KustoServiceResourceId;
+            if (this.cloudInfo.LoginMfaRequired) {
+                resourceUri = resourceUri.replace(".kusto.", ".kustomfa.");
+            }
+            this.scopes = [resourceUri + "/.default"];
+            this.additionalCloudSettingsInit();
             this.initClient();
             this.initialized = true;
         }
@@ -181,6 +184,8 @@ export abstract class AzureIdentityProvider extends CloudSettingsTokenProvider {
     /**
      * Returns the cluster's cloud login endpoint as the authority host for credentials that send secrets to Entra ID,
      * so that sovereign cloud credentials are not sent to the public cloud authority.
+     * MSAL doesn't validate the authority for ADFS tenants or when instance discovery is disabled, so in those cases
+     * only the well-known Microsoft Entra ID login endpoints are accepted.
      */
     protected getAuthorityHost(): string {
         const invalidEndpointError = () =>
@@ -196,7 +201,17 @@ export abstract class AzureIdentityProvider extends CloudSettingsTokenProvider {
         if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
             throw invalidEndpointError();
         }
-        return url.origin;
+        const authorityHost = url.origin;
+        if ((this.authorityId?.toLowerCase() === "adfs" || this.isInstanceDiscoveryDisabled()) && !wellKnownLoginEndpoints.has(authorityHost)) {
+            throw new Error(
+                `Login endpoint '${authorityHost}' in the cloud info for cluster '${this.kustoUri}' is not a well-known Microsoft Entra ID login endpoint, so it can't be used when authority validation is disabled (ADFS tenant or disableInstanceDiscovery)`,
+            );
+        }
+        return authorityHost;
+    }
+
+    protected isInstanceDiscoveryDisabled(): boolean {
+        return false;
     }
 
     abstract getCredential(): TokenCredential;
@@ -243,6 +258,10 @@ export class UserPromptProvider extends AzureIdentityProvider {
             clientId: this.interactiveCredentialOptions?.clientId ?? this.cloudInfo.KustoClientAppId,
             redirectUri: this.interactiveCredentialOptions?.redirectUri ?? `http://localhost:${this.getRandomPortInRange()}/`,
         });
+    }
+
+    protected isInstanceDiscoveryDisabled(): boolean {
+        return !!this.interactiveCredentialOptions?.disableInstanceDiscovery;
     }
 
     private getRandomPortInRange() {

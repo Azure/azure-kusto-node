@@ -27,8 +27,9 @@ const { CloudSettings } = await import("../src/cloudSettings.js");
 const { ApplicationCertificateTokenProvider, ApplicationKeyTokenProvider, DeviceLoginTokenProvider, UserPassTokenProvider, UserPromptProvider } =
     await import("../src/tokenProvider.js");
 type CloudSettingsTokenProvider = import("../src/tokenProvider.js").CloudSettingsTokenProvider;
+type CloudInfo = import("../src/cloudSettings.js").CloudInfo;
 
-const writeCloudInfo = (kustoUri: string, loginEndpoint: string) =>
+const writeCloudInfo = (kustoUri: string, loginEndpoint: string, overrides?: Partial<CloudInfo>) =>
     CloudSettings.writeToCache(kustoUri, {
         LoginEndpoint: loginEndpoint,
         LoginMfaRequired: false,
@@ -36,6 +37,7 @@ const writeCloudInfo = (kustoUri: string, loginEndpoint: string) =>
         KustoClientRedirectUri: "https://microsoft/kustoclient",
         KustoServiceResourceId: "https://kusto.kusto.usgovcloudapi.net",
         FirstPartyAuthorityUrl: `${loginEndpoint}/f8cdef31-a31e-4b4a-93e4-5f571e91255a`,
+        ...overrides,
     });
 
 const providerFactories: [string, (kustoUri: string) => CloudSettingsTokenProvider][] = [
@@ -80,6 +82,60 @@ describe("Sovereign cloud authority", () => {
 
         for (let attempt = 0; attempt < 2; attempt++) {
             await assert.rejects(() => provider.acquireToken(), /Invalid login endpoint in the cloud info/);
+        }
+    });
+
+    let unvalidatedClusterCount = 0;
+    it.concurrent.each<[string, string, (kustoUri: string) => CloudSettingsTokenProvider, string | RegExp]>([
+        [
+            "rejects an unknown login endpoint for an ADFS tenant",
+            "https://login.custom.example",
+            (uri) => new ApplicationKeyTokenProvider(uri, "app", "key", "adfs"),
+            /not a well-known Microsoft Entra ID login endpoint/,
+        ],
+        [
+            "rejects an unknown login endpoint when instance discovery is disabled",
+            "https://login.custom.example",
+            (uri) => new UserPromptProvider(uri, { tenantId: "tenant", disableInstanceDiscovery: true }),
+            /not a well-known Microsoft Entra ID login endpoint/,
+        ],
+        [
+            "accepts a well-known login endpoint when instance discovery is disabled",
+            "https://login.microsoftonline.us",
+            (uri) => new UserPromptProvider(uri, { tenantId: "tenant", disableInstanceDiscovery: true }),
+            "authorityHost=https://login.microsoftonline.us",
+        ],
+        [
+            "keeps an explicit authority host when instance discovery is disabled",
+            "https://login.custom.example",
+            (uri) => new UserPromptProvider(uri, { tenantId: "tenant", disableInstanceDiscovery: true, authorityHost: "https://login.explicit.example" }),
+            "authorityHost=https://login.explicit.example",
+        ],
+        [
+            "leaves an unknown login endpoint to MSAL authority validation otherwise",
+            "https://login.custom.example",
+            (uri) => new ApplicationKeyTokenProvider(uri, "app", "key", "tenant"),
+            "authorityHost=https://login.custom.example",
+        ],
+    ])("%s", async (_, loginEndpoint, createProvider, expected) => {
+        const kustoUri = `https://unvalidated${unvalidatedClusterCount++}.kusto.usgovcloudapi.net`;
+        writeCloudInfo(kustoUri, loginEndpoint);
+        const provider = createProvider(kustoUri);
+
+        if (expected instanceof RegExp) {
+            await assert.rejects(() => provider.acquireToken(), expected);
+        } else {
+            assert.strictEqual((await provider.acquireToken()).accessToken, expected);
+        }
+    });
+
+    it.concurrent("reruns the whole initialization after a failed attempt", async () => {
+        const kustoUri = "https://mfanoresource.kusto.usgovcloudapi.net";
+        writeCloudInfo(kustoUri, "https://login.microsoftonline.us", { LoginMfaRequired: true, KustoServiceResourceId: undefined });
+        const provider = new ApplicationKeyTokenProvider(kustoUri, "app", "key", "tenant");
+
+        for (let attempt = 0; attempt < 2; attempt++) {
+            await assert.rejects(() => provider.acquireToken(), TypeError);
         }
     });
 });
