@@ -272,7 +272,8 @@ export class UserPromptProvider extends AzureIdentityProvider {
     getCredential(): TokenCredential {
         return new InteractiveBrowserCredential({
             ...this.interactiveCredentialOptions,
-            authorityHost: this.interactiveCredentialOptions?.authorityHost ?? this.getAuthorityHost(),
+            // @azure/identity treats an empty authority host as unset, so fall back to the cluster's login endpoint for it too.
+            authorityHost: this.interactiveCredentialOptions?.authorityHost || this.getAuthorityHost(),
             tenantId: this.authorityId,
             clientId: this.interactiveCredentialOptions?.clientId ?? this.cloudInfo.KustoClientAppId,
             redirectUri: this.interactiveCredentialOptions?.redirectUri ?? `http://localhost:${this.getRandomPortInRange()}/`,

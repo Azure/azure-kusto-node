@@ -67,6 +67,15 @@ describe("Sovereign cloud authority", () => {
         assert.strictEqual(token.accessToken, "authorityHost=https://login.custom.example");
     });
 
+    it.concurrent("UserPromptProvider treats an empty authority host as unset", async () => {
+        const kustoUri = "https://userpromptempty.kusto.usgovcloudapi.net";
+        writeCloudInfo(kustoUri, "https://login.microsoftonline.us");
+
+        const token = await new UserPromptProvider(kustoUri, { authorityHost: "" }).acquireToken();
+
+        assert.strictEqual(token.accessToken, "authorityHost=https://login.microsoftonline.us");
+    });
+
     let invalidClusterCount = 0;
     it.concurrent.each([
         "http://login.microsoftonline.us",
