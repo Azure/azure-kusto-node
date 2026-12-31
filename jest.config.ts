@@ -9,6 +9,9 @@ import { createDefaultEsmPreset } from "ts-jest";
 // See https://kulshekhar.github.io/ts-jest/docs/guides/esm-support/
 const defaultEsmPreset = createDefaultEsmPreset();
 
+// Tests that load the browser builds of the dependencies run only in the browser project.
+const browserRuntimeTests = "**/test/**/*BrowserRuntimeTest.ts";
+
 const baseConfig: Config = {
     ...defaultEsmPreset,
     moduleNameMapper: {
@@ -17,7 +20,7 @@ const baseConfig: Config = {
     testEnvironment: "node",
     prettierPath: "prettier",
     maxWorkers: 200,
-    testMatch: ["**/test/**/*Test.ts"],
+    testMatch: ["**/test/**/*Test.ts", `!${browserRuntimeTests}`],
 };
 
 const config: JestConfigWithTsJest = {
@@ -28,6 +31,13 @@ const config: JestConfigWithTsJest = {
             displayName: "azure-kusto-data",
             rootDir: "packages/azure-kusto-data",
             ...baseConfig,
+        },
+        {
+            displayName: "azure-kusto-data (browser)",
+            rootDir: "packages/azure-kusto-data",
+            ...baseConfig,
+            testMatch: [browserRuntimeTests],
+            testEnvironmentOptions: { customExportConditions: ["browser"] },
         },
         {
             displayName: "azure-kusto-ingest",

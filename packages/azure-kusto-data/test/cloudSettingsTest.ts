@@ -32,6 +32,29 @@ describe("CloudSettings.getAuthMetadataEndpointFromClusterUri", () => {
     });
 });
 
+describe("CloudSettings.isPublicCloudFallback", () => {
+    it("is true only for the default cloud info, and only when AadAuthorityUri wasn't set", () => {
+        const savedAadAuthorityUri = process.env.AadAuthorityUri;
+        const createCloudSettings = () => new (CloudSettings.constructor as new () => typeof CloudSettings)();
+        try {
+            delete process.env.AadAuthorityUri;
+            const unconfigured = createCloudSettings();
+            assert.strictEqual(unconfigured.isPublicCloudFallback(unconfigured.defaultCloudInfo), true);
+            assert.strictEqual(unconfigured.isPublicCloudFallback({ ...unconfigured.defaultCloudInfo }), false);
+
+            process.env.AadAuthorityUri = "https://login.microsoftonline.com";
+            const configured = createCloudSettings();
+            assert.strictEqual(configured.isPublicCloudFallback(configured.defaultCloudInfo), false);
+        } finally {
+            if (savedAadAuthorityUri === undefined) {
+                delete process.env.AadAuthorityUri;
+            } else {
+                process.env.AadAuthorityUri = savedAadAuthorityUri;
+            }
+        }
+    });
+});
+
 describe("CloudSettings Host-based Caching", () => {
     beforeEach(() => {
         // Clear the cache before each test

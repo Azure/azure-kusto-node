@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Authenticate against the cluster's own cloud. The application key, application certificate, username/password, device code and interactive token providers now use the login endpoint from the cluster's authentication metadata as the Microsoft Entra authority host, instead of the public cloud default, matching the .NET, Python and Java SDKs. A login endpoint that is not an HTTPS origin is rejected. When the authority isn't validated before credentials are sent (`disableInstanceDiscovery`, or an application key or password in a browser), only well-known Microsoft Entra ID login endpoints are accepted from the metadata. For an ADFS tenant (`adfs`), whose authority is a federation server rather than the cluster's login endpoint, the authority host is still left to `@azure/identity` (`AZURE_AUTHORITY_HOST` or its default). When a cluster provides no authentication metadata and `AadAuthorityUri` isn't set, credentials use `AZURE_AUTHORITY_HOST` if it's set, as `@azure/identity` does; this doesn't change which endpoints are trusted. A token provider whose initialization fails now retries it fully on the next call.
+
 ### Security
 
 - Remediate Dependabot alerts in development tooling dependencies (not shipped with the SDKs): override `tar` to 8.0.2 and `minimatch` 10/11 to 11.0.10.

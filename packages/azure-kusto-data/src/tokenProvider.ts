@@ -15,7 +15,9 @@ import {
     InteractiveBrowserCredential,
 } from "@azure/identity";
 import { TokenCredential } from "@azure/core-auth";
+import { isNodeLike } from "@azure/core-util";
 import { CloudInfo, CloudSettings } from "./cloudSettings.js";
+import { default as endpointsData } from "./wellKnownKustoEndpoints.js";
 
 export declare type TokenResponse = {
     tokenType: string;
@@ -28,6 +30,8 @@ export interface TokenType {
 }
 
 const BEARER_TYPE = "Bearer";
+
+const wellKnownLoginEndpoints = new Set(Object.keys(endpointsData.AllowedEndpointsByLogin));
 
 /**
  * This base class abstracts token acquisition for all implementations.
@@ -110,14 +114,15 @@ export abstract class CloudSettingsTokenProvider extends TokenProviderBase {
         if (!this.initialized) {
             if (this.cloudInfo == null) {
                 this.cloudInfo = await CloudSettings.getCloudInfoForCluster(this.kustoUri);
-                let resourceUri = this.cloudInfo.KustoServiceResourceId;
-                if (this.cloudInfo.LoginMfaRequired) {
-                    resourceUri = resourceUri.replace(".kusto.", ".kustomfa.");
-                }
-                this.scopes = [resourceUri + "/.default"];
-                this.additionalCloudSettingsInit();
-                this.initClient();
             }
+            // Rerun the rest of the initialization on every call until it succeeds, so a failed attempt can't leave the provider partially initialized.
+            let resourceUri = this.cloudInfo.KustoServiceResourceId;
+            if (this.cloudInfo.LoginMfaRequired) {
+                resourceUri = resourceUri.replace(".kusto.", ".kustomfa.");
+            }
+            this.scopes = [resourceUri + "/.default"];
+            this.additionalCloudSettingsInit();
+            this.initClient();
             this.initialized = true;
         }
 
@@ -177,6 +182,61 @@ export abstract class AzureIdentityProvider extends CloudSettingsTokenProvider {
         return base;
     }
 
+    /**
+     * Returns the cluster's cloud login endpoint as the authority host for credentials that send secrets to Entra ID,
+     * so that sovereign cloud credentials are not sent to the public cloud authority.
+     * When the authority host isn't validated before credentials are sent to it (see isAuthorityValidated), only the
+     * well-known Microsoft Entra ID login endpoints are accepted.
+     * An ADFS authority is a federation server rather than the cluster's login endpoint, and MSAL doesn't validate it,
+     * so for an ADFS tenant the authority host is left to @azure/identity (AZURE_AUTHORITY_HOST or its default).
+     */
+    protected getAuthorityHost(): string | undefined {
+        if (this.authorityId?.toLowerCase() === "adfs") {
+            return undefined;
+        }
+        const [loginEndpoint, source] = this.getLoginEndpoint();
+        const invalidEndpointError = () =>
+            new Error(
+                `Invalid login endpoint in ${source} for cluster '${this.kustoUri}': expected an HTTPS origin without credentials, path, query or fragment`,
+            );
+        let url: URL;
+        try {
+            url = new URL(loginEndpoint);
+        } catch {
+            throw invalidEndpointError();
+        }
+        if (url.protocol !== "https:" || url.username || url.password || url.pathname !== "/" || url.search || url.hash) {
+            throw invalidEndpointError();
+        }
+        const authorityHost = url.origin;
+        if (!this.isAuthorityValidated() && !wellKnownLoginEndpoints.has(authorityHost)) {
+            throw new Error(
+                `Login endpoint '${authorityHost}' in ${source} for cluster '${this.kustoUri}' is not a well-known Microsoft Entra ID login endpoint, so it can't be used without authority validation (disableInstanceDiscovery, or an application key or password in a browser)`,
+            );
+        }
+        return authorityHost;
+    }
+
+    /**
+     * Without authentication metadata from the cluster or an AadAuthorityUri, the default cloud info only knows the public cloud,
+     * so AZURE_AUTHORITY_HOST is honored like @azure/identity does, read when the credential is created.
+     * It only selects the credential's authority, not which endpoints are trusted.
+     */
+    private getLoginEndpoint(): [loginEndpoint: string, source: string] {
+        const environmentAuthorityHost = isNodeLike ? process.env.AZURE_AUTHORITY_HOST : undefined;
+        if (environmentAuthorityHost && CloudSettings.isPublicCloudFallback(this.cloudInfo)) {
+            return [environmentAuthorityHost, "AZURE_AUTHORITY_HOST"];
+        }
+        return [this.cloudInfo.LoginEndpoint, "the cloud info"];
+    }
+
+    /**
+     * Whether MSAL validates the authority host (through instance discovery) before credentials are sent to it.
+     */
+    protected isAuthorityValidated(): boolean {
+        return true;
+    }
+
     abstract getCredential(): TokenCredential;
 }
 
@@ -216,10 +276,16 @@ export class UserPromptProvider extends AzureIdentityProvider {
     getCredential(): TokenCredential {
         return new InteractiveBrowserCredential({
             ...this.interactiveCredentialOptions,
+            // @azure/identity treats an empty authority host as unset, so fall back to the cluster's login endpoint for it too.
+            authorityHost: this.interactiveCredentialOptions?.authorityHost || this.getAuthorityHost(),
             tenantId: this.authorityId,
             clientId: this.interactiveCredentialOptions?.clientId ?? this.cloudInfo.KustoClientAppId,
             redirectUri: this.interactiveCredentialOptions?.redirectUri ?? `http://localhost:${this.getRandomPortInRange()}/`,
         });
+    }
+
+    protected isAuthorityValidated(): boolean {
+        return super.isAuthorityValidated() && !this.interactiveCredentialOptions?.disableInstanceDiscovery;
     }
 
     private getRandomPortInRange() {
@@ -284,7 +350,14 @@ export class UserPassTokenProvider extends AzureIdentityProvider {
     }
 
     getCredential(): TokenCredential {
-        return new UsernamePasswordCredential(this.authorityId!, this.cloudInfo.KustoClientAppId, this.userName, this.password);
+        return new UsernamePasswordCredential(this.authorityId!, this.cloudInfo.KustoClientAppId, this.userName, this.password, {
+            authorityHost: this.getAuthorityHost(),
+        });
+    }
+
+    // In browsers, @azure/identity sends the password straight to the authority host, without MSAL.
+    protected isAuthorityValidated(): boolean {
+        return isNodeLike && super.isAuthorityValidated();
     }
 
     context(): Record<string, any> {
@@ -311,6 +384,7 @@ export class DeviceLoginTokenProvider extends AzureIdentityProvider {
 
     getCredential(): TokenCredential {
         return new DeviceCodeCredential({
+            authorityHost: this.getAuthorityHost(),
             tenantId: this.authorityId,
             clientId: this.cloudInfo.KustoClientAppId,
             userPromptCallback: this.deviceCodeCallback,
@@ -336,6 +410,10 @@ export class ApplicationCertificateTokenProvider extends AzureIdentityProvider {
     }
 
     getCredential(): TokenCredential {
+        const options: ClientCertificateCredentialOptions = {
+            authorityHost: this.getAuthorityHost(),
+            sendCertificateChain: this.sendX5c,
+        };
         if (this.certPrivateKey) {
             return new ClientCertificateCredential(
                 this.authorityId!,
@@ -343,15 +421,11 @@ export class ApplicationCertificateTokenProvider extends AzureIdentityProvider {
                 {
                     certificate: this.certPrivateKey,
                 } as ClientCertificatePEMCertificate,
-                {
-                    sendCertificateChain: this.sendX5c,
-                } as ClientCertificateCredentialOptions,
+                options,
             );
         }
 
-        return new ClientCertificateCredential(this.authorityId!, this.appClientId!, this.certPath!, {
-            sendCertificateChain: this.sendX5c,
-        } as ClientCertificateCredentialOptions);
+        return new ClientCertificateCredential(this.authorityId!, this.appClientId!, this.certPath!, options);
     }
 
     context(): Record<string, any> {
@@ -382,7 +456,13 @@ export class ApplicationKeyTokenProvider extends AzureIdentityProvider {
             this.authorityId!, // The tenant ID in Azure Active Directory
             this.appClientId, // The app registration client Id in the AAD tenant
             this.appKey, // The app registration secret for the registered application
+            { authorityHost: this.getAuthorityHost() },
         );
+    }
+
+    // In browsers, @azure/identity sends the client secret straight to the authority host, without MSAL.
+    protected isAuthorityValidated(): boolean {
+        return isNodeLike && super.isAuthorityValidated();
     }
 
     context(): Record<string, any> {
