@@ -118,6 +118,12 @@ describe("Sovereign cloud authority", () => {
             "authorityHost=undefined",
         ],
         [
+            "uses the login endpoint for a tenant that only differs from ADFS in case, as @azure/identity does",
+            "https://login.microsoftonline.us",
+            (uri) => new ApplicationKeyTokenProvider(uri, "app", "key", "ADFS"),
+            "authorityHost=https://login.microsoftonline.us",
+        ],
+        [
             "rejects an unknown login endpoint when instance discovery is disabled",
             "https://login.custom.example",
             (uri) => new UserPromptProvider(uri, { tenantId: "tenant", disableInstanceDiscovery: true }),

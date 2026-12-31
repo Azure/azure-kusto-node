@@ -61,6 +61,23 @@ const writeCloudInfo = (kustoUri: string, loginEndpoint: string) =>
     });
 const requestedHosts = () => [...new Set(requests.map((request) => request.url.host))];
 
+const withAzureAuthorityHost = async (authorityHost: string | undefined, action: () => Promise<void>) => {
+    const savedAuthorityHost = process.env.AZURE_AUTHORITY_HOST;
+    const set = (value: string | undefined) => {
+        if (value === undefined) {
+            delete process.env.AZURE_AUTHORITY_HOST;
+        } else {
+            process.env.AZURE_AUTHORITY_HOST = value;
+        }
+    };
+    set(authorityHost);
+    try {
+        await action();
+    } finally {
+        set(savedAuthorityHost);
+    }
+};
+
 const appId = "00000000-0000-0000-0000-000000000001";
 const tenantId = "00000000-0000-0000-0000-000000000002";
 const secret = "test-client-secret";
@@ -115,18 +132,21 @@ describe("Token requests with @azure/identity", () => {
     it("use the federation server in AZURE_AUTHORITY_HOST for an ADFS tenant", async () => {
         const kustoUri = "https://adfs.kusto.usgovcloudapi.net";
         writeCloudInfo(kustoUri, "https://login.microsoftonline.us");
-        const savedAuthorityHost = process.env.AZURE_AUTHORITY_HOST;
-        process.env.AZURE_AUTHORITY_HOST = "https://adfs.contoso.com";
-        try {
-            await assert.rejects(() => new ApplicationKeyTokenProvider(kustoUri, appId, secret, "adfs").acquireToken());
-        } finally {
-            if (savedAuthorityHost === undefined) {
-                delete process.env.AZURE_AUTHORITY_HOST;
-            } else {
-                process.env.AZURE_AUTHORITY_HOST = savedAuthorityHost;
-            }
-        }
+
+        await withAzureAuthorityHost("https://adfs.contoso.com", () =>
+            assert.rejects(() => new ApplicationKeyTokenProvider(kustoUri, appId, secret, "adfs").acquireToken()),
+        );
 
         assert.deepStrictEqual(requestedHosts(), ["adfs.contoso.com"]);
+    });
+
+    it("send a tenant that only differs from ADFS in case only to the cluster's login endpoint", async () => {
+        const kustoUri = "https://adfscase.kusto.usgovcloudapi.net";
+        writeCloudInfo(kustoUri, "https://login.microsoftonline.us");
+
+        await withAzureAuthorityHost(undefined, () => assert.rejects(() => new ApplicationKeyTokenProvider(kustoUri, appId, secret, "ADFS").acquireToken()));
+
+        assert.deepStrictEqual(requestedHosts(), ["login.microsoftonline.us"]);
+        assert.ok(requests.some((request) => request.body.includes(`client_secret=${secret}`)));
     });
 });

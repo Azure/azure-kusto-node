@@ -188,10 +188,11 @@ export abstract class AzureIdentityProvider extends CloudSettingsTokenProvider {
      * When the authority host isn't validated before credentials are sent to it (see isAuthorityValidated), only the
      * well-known Microsoft Entra ID login endpoints are accepted.
      * An ADFS authority is a federation server rather than the cluster's login endpoint, and MSAL doesn't validate it,
-     * so for an ADFS tenant the authority host is left to @azure/identity (AZURE_AUTHORITY_HOST or its default).
+     * so for the ADFS tenant the authority host is left to @azure/identity (AZURE_AUTHORITY_HOST or its default).
+     * The tenant is matched exactly, as @azure/identity does, since it treats any other casing as a Microsoft Entra ID tenant.
      */
     protected getAuthorityHost(): string | undefined {
-        if (this.authorityId?.toLowerCase() === "adfs") {
+        if (this.authorityId === "adfs") {
             return undefined;
         }
         const [loginEndpoint, source] = this.getLoginEndpoint();
