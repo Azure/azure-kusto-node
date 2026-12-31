@@ -129,14 +129,42 @@ describe("Sovereign cloud authority", () => {
         }
     });
 
-    it.concurrent("reruns the whole initialization after a failed attempt", async () => {
-        const kustoUri = "https://mfanoresource.kusto.usgovcloudapi.net";
-        writeCloudInfo(kustoUri, "https://login.microsoftonline.us", { LoginMfaRequired: true, KustoServiceResourceId: undefined });
+    it.concurrent.each<[string, (kustoUri: string, provider: CloudSettingsTokenProvider) => void]>([
+        [
+            "computing the scope",
+            (kustoUri) => {
+                const cloudInfo = CloudSettings.getFromCache(kustoUri);
+                const resourceId = cloudInfo.KustoServiceResourceId;
+                let failed = false;
+                Object.defineProperty(cloudInfo, "KustoServiceResourceId", {
+                    get: () => {
+                        if (!failed) {
+                            failed = true;
+                            throw new Error("transient failure");
+                        }
+                        return resourceId;
+                    },
+                });
+            },
+        ],
+        [
+            "creating the credential",
+            (_, provider) =>
+                jest.spyOn(provider, "initClient").mockImplementationOnce(() => {
+                    throw new Error("transient failure");
+                }),
+        ],
+    ])("recovers from a failure while %s on the next call", async (step, failOnce) => {
+        const kustoUri = `https://retry-${step.replace(/ /g, "-")}.kusto.usgovcloudapi.net`;
+        writeCloudInfo(kustoUri, "https://login.microsoftonline.us", { LoginMfaRequired: true });
         const provider = new ApplicationKeyTokenProvider(kustoUri, "app", "key", "tenant");
+        failOnce(kustoUri, provider);
 
-        for (let attempt = 0; attempt < 2; attempt++) {
-            await assert.rejects(() => provider.acquireToken(), TypeError);
-        }
+        await assert.rejects(() => provider.acquireToken(), /transient failure/);
+        const token = await provider.acquireToken();
+
+        assert.strictEqual(token.accessToken, "authorityHost=https://login.microsoftonline.us");
+        assert.deepStrictEqual(provider.scopes, ["https://kusto.kustomfa.usgovcloudapi.net/.default"]);
     });
 
     // The default cloud info falls back to AZURE_AUTHORITY_HOST only when AadAuthorityUri wasn't set when the SDK was imported.
