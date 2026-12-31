@@ -187,8 +187,13 @@ export abstract class AzureIdentityProvider extends CloudSettingsTokenProvider {
      * so that sovereign cloud credentials are not sent to the public cloud authority.
      * When the authority host isn't validated before credentials are sent to it (see isAuthorityValidated), only the
      * well-known Microsoft Entra ID login endpoints are accepted.
+     * An ADFS authority is a federation server rather than the cluster's login endpoint, and MSAL doesn't validate it,
+     * so for an ADFS tenant the authority host is left to @azure/identity (AZURE_AUTHORITY_HOST or its default).
      */
-    protected getAuthorityHost(): string {
+    protected getAuthorityHost(): string | undefined {
+        if (this.authorityId?.toLowerCase() === "adfs") {
+            return undefined;
+        }
         const [loginEndpoint, source] = this.getLoginEndpoint();
         const invalidEndpointError = () =>
             new Error(
@@ -206,7 +211,7 @@ export abstract class AzureIdentityProvider extends CloudSettingsTokenProvider {
         const authorityHost = url.origin;
         if (!this.isAuthorityValidated() && !wellKnownLoginEndpoints.has(authorityHost)) {
             throw new Error(
-                `Login endpoint '${authorityHost}' in ${source} for cluster '${this.kustoUri}' is not a well-known Microsoft Entra ID login endpoint, so it can't be used without authority validation (ADFS tenant, disableInstanceDiscovery, or an application key or password in a browser)`,
+                `Login endpoint '${authorityHost}' in ${source} for cluster '${this.kustoUri}' is not a well-known Microsoft Entra ID login endpoint, so it can't be used without authority validation (disableInstanceDiscovery, or an application key or password in a browser)`,
             );
         }
         return authorityHost;
@@ -227,10 +232,9 @@ export abstract class AzureIdentityProvider extends CloudSettingsTokenProvider {
 
     /**
      * Whether MSAL validates the authority host (through instance discovery) before credentials are sent to it.
-     * MSAL treats the authority of an ADFS tenant as known without validating it.
      */
     protected isAuthorityValidated(): boolean {
-        return this.authorityId?.toLowerCase() !== "adfs";
+        return true;
     }
 
     abstract getCredential(): TokenCredential;

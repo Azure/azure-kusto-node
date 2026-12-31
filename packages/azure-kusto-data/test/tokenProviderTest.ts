@@ -97,10 +97,10 @@ describe("Sovereign cloud authority", () => {
     let unvalidatedClusterCount = 0;
     it.concurrent.each<[string, string, (kustoUri: string) => CloudSettingsTokenProvider, string | RegExp]>([
         [
-            "rejects an unknown login endpoint for an ADFS tenant",
+            "leaves the authority host of an ADFS tenant to @azure/identity",
             "https://login.custom.example",
             (uri) => new ApplicationKeyTokenProvider(uri, "app", "key", "adfs"),
-            /not a well-known Microsoft Entra ID login endpoint/,
+            "authorityHost=undefined",
         ],
         [
             "rejects an unknown login endpoint when instance discovery is disabled",
