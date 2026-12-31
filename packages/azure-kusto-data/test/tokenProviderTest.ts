@@ -26,6 +26,8 @@ jest.unstable_mockModule("@azure/identity", () => ({
 const { CloudSettings } = await import("../src/cloudSettings.js");
 const { ApplicationCertificateTokenProvider, ApplicationKeyTokenProvider, DeviceLoginTokenProvider, UserPassTokenProvider, UserPromptProvider } =
     await import("../src/tokenProvider.js");
+const { KustoConnectionStringBuilder } = await import("../src/connectionBuilder.js");
+const { AadHelper } = await import("../src/security.js");
 type CloudSettingsTokenProvider = import("../src/tokenProvider.js").CloudSettingsTokenProvider;
 type CloudInfo = import("../src/cloudSettings.js").CloudInfo;
 
@@ -74,6 +76,19 @@ describe("Sovereign cloud authority", () => {
         const token = await new UserPromptProvider(kustoUri, { authorityHost: "" }).acquireToken();
 
         assert.strictEqual(token.accessToken, "authorityHost=https://login.microsoftonline.us");
+    });
+
+    let userPromptBuilderCount = 0;
+    it.concurrent.each([
+        ["an explicit authority host", { tenantId: "tenant", authorityHost: "https://login.custom.example" }, "authorityHost=https://login.custom.example"],
+        ["an ADFS tenant", { tenantId: "adfs" }, "authorityHost=undefined"],
+    ])("KustoConnectionStringBuilder.withUserPrompt keeps %s", async (_, options, expected) => {
+        const kustoUri = `https://userpromptbuilder${userPromptBuilderCount++}.kusto.usgovcloudapi.net`;
+        writeCloudInfo(kustoUri, "https://login.microsoftonline.us");
+
+        const authHeader = await new AadHelper(KustoConnectionStringBuilder.withUserPrompt(kustoUri, options)).getAuthHeader();
+
+        assert.strictEqual(authHeader, `Bearer ${expected}`);
     });
 
     let invalidClusterCount = 0;

@@ -173,6 +173,7 @@ export class KustoConnectionStringBuilder extends KustoConnectionStringBuilderBa
         } else if (options) {
             options.tenantId = kcsb.authorityId;
         }
+        kcsb.interactiveCredentialOptions = options;
 
         kcsb.timeoutMs = timeoutMs;
 

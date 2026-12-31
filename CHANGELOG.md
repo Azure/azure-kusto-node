@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - Authenticate against the cluster's own cloud. The application key, application certificate, username/password, device code and interactive token providers now use the login endpoint from the cluster's authentication metadata as the Microsoft Entra authority host, instead of the public cloud default, matching the .NET, Python and Java SDKs. A login endpoint that is not an HTTPS origin is rejected. When the authority isn't validated before credentials are sent (`disableInstanceDiscovery`, or an application key or password in a browser), only well-known Microsoft Entra ID login endpoints are accepted from the metadata. For an ADFS tenant (`adfs`), whose authority is a federation server rather than the cluster's login endpoint, the authority host is still left to `@azure/identity` (`AZURE_AUTHORITY_HOST` or its default). When a cluster provides no authentication metadata and `AadAuthorityUri` isn't set, credentials use `AZURE_AUTHORITY_HOST` if it's set, as `@azure/identity` does; this doesn't change which endpoints are trusted. A token provider whose initialization fails now retries it fully on the next call.
+- In Node.js, `KustoConnectionStringBuilder.withUserPrompt` now passes its options (such as `tenantId`, `loginHint`, `redirectUri` and `authorityHost`) to the interactive credential. Previously they were ignored in Node.js; the browser builder already passed them.
 
 ### Security
 
